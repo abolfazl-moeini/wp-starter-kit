@@ -1404,6 +1404,16 @@ export async function prepareRelease(options = {}) {
     rmSync(targetZip, { force: true });
   }
 
+  const pkgJsonPath = path.join(root, "package.json");
+  if (existsSync(pkgJsonPath)) {
+    try {
+      const pkg = JSON.parse(readFileSync(pkgJsonPath, "utf8"));
+      if (pkg.scripts && pkg.scripts.build) {
+        spawnSync("npm", ["run", "build"], { cwd: root, stdio: "inherit" });
+      }
+    } catch (_) {}
+  }
+
   const zipPath = skipZip ? null : await createReleaseZip(outAbs, slug);
 
   if (zipPath) {

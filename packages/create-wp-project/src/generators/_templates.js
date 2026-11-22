@@ -1678,6 +1678,9 @@ export function buildComposerJson(vars) {
     },
     "require-dev": {
       "rector/rector": "^2.0",
+      "szepeviktor/phpstan-wordpress": "^1.3",
+      "phpcompatibility/php-compatibility": "^9.3",
+      "dealerdirect/phpcodesniffer-composer-installer": "^1.0",
     },
     extra: {
       strauss: {

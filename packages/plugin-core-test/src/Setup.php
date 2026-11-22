@@ -23,7 +23,7 @@ class Setup {
 	 * @since 1.0.0
 	 * @throws \Exception
 	 */
-	public static function setup( callable $setup = null ): void {
+	public static function setup( ?callable $setup = null ): void {
 
 		require __DIR__ . '/functions.php';
 
