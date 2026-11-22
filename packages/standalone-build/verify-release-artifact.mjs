@@ -457,6 +457,39 @@ function lintArtifactPhp(root, allFiles, phpBin) {
 }
 
 /**
+ * Detect corrupted FQCN string literals (e.g. '\\\\WPDevFramework\\...')
+ * that result from un-trimmed leading backslash doubling in string transformer.
+ */
+function auditCorruptedFqcnStrings(root, allFiles) {
+  const failures = [];
+  const targets = allFiles.filter((f) => f.endsWith(".php") && !/\/(tests?|docs?|examples?|demo)\//i.test(f));
+  const corruptedRegex = /['"]\\\\\\\\[a-zA-Z_\x7f-\xff][a-zA-Z0-9_\x7f-\xff]*(\\\\[a-zA-Z0-9_\x7f-\xff]+)+/g;
+
+  for (const rel of targets) {
+    try {
+      const content = readFileSync(path.join(root, rel), "utf8");
+      if (content.includes("\\\\\\\\")) {
+        const lines = content.split("\n");
+        for (let i = 0; i < lines.length; i++) {
+          const line = lines[i];
+          const match = line.match(corruptedRegex);
+          if (match) {
+            failures.push({
+              file: rel,
+              line: i + 1,
+              match: match[0].trim(),
+            });
+          }
+        }
+      }
+    } catch {
+      // Ignore read errors
+    }
+  }
+  return failures;
+}
+
+/**
  * Cross-plugin coexistence audit: detects the alias-before-declaration
  * pattern that fatals WordPress during plugin activation.
  */
@@ -590,6 +623,15 @@ async function runAudit(opts) {
         message: `PHP syntax error in '${fail.file}': ${fail.error}`,
       });
     }
+  }
+
+  const corruptedFqcnFailures = auditCorruptedFqcnStrings(artifactRoot, allFiles);
+  for (const fail of corruptedFqcnFailures) {
+    findings.push({
+      check: "corrupted-fqcn-string",
+      severity: "fatal",
+      message: `Corrupted FQCN string with quadruple backslashes detected in '${fail.file}' at line ${fail.line}: ${fail.match}`,
+    });
   }
 
   findings.push(

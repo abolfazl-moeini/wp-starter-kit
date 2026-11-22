@@ -3350,7 +3350,7 @@ class Plan3_Transformer {
 					}
 					if ( $str_resolved_target !== null ) {
 						$quote = $text[0];
-						$target = $str_resolved_target . $str_method_suffix;
+						$target = ltrim( $str_resolved_target, '\\' ) . $str_method_suffix;
 						if ( ! $this->flatten_namespaces && substr( $raw_str, 0, 1 ) === '\\' ) {
 							$target = '\\' . $target;
 						}

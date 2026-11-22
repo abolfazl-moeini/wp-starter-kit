@@ -136,6 +136,22 @@ const STATIC_CANONICAL_TEST_REGISTRY = {
     "releaseSameRun": false,
     "tier": "unit"
   },
+  "corrupted-fqcn-gate.test.mjs": {
+    "tools": [
+      "tools/inline-wpdev-closure.mjs",
+      "tools/plan3/transformer.php"
+    ],
+    "artifacts": [],
+    "requiredBy": [],
+    "criticality": "normal",
+    "allowedModes": [
+      "affected",
+      "full",
+      "release"
+    ],
+    "releaseSameRun": false,
+    "tier": "unit"
+  },
   "dag-cancellation-subprocess.test.mjs": {
     "tools": [
       "tools/build-dag-runner.mjs"

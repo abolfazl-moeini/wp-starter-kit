@@ -113,6 +113,14 @@ if ( ! defined( '{{slug_constant}}_PLUGIN_DIR' ) ) {
     define( '{{slug_constant}}_PLUGIN_DIR', plugin_dir_path( __FILE__ ) );
 }
 
+/**
+ * Define shared brand top-level menu slug before framework or vendor autoload.
+ * Ensures this host plugin controls its admin menu root without fallback collision.
+ */
+if ( ! defined( 'WPDEV_BRAND_MENU_SLUG' ) ) {
+    define( 'WPDEV_BRAND_MENU_SLUG', '{{slug}}' );
+}
+
 /*
  * -----------------------------------------------------------------------------
  * Composer autoloaders (scoped vendor FIRST)

@@ -3,7 +3,7 @@
  * Plugin Name:       WPDev Starter
  * Plugin URI:        https://github.com/abolfazl-moeini/wp-plugin-starter-kit
  * Description:       WordPress plugin starter kit — modular monolith reference implementation.
- * Version:           1.1.1
+ * Version:           1.1.2
  * Requires at least: 6.4
  * Requires PHP:      7.4
  * Author:            wp-starter-kit
@@ -24,7 +24,7 @@ if ( defined( 'WPDEV_STARTER_LOADED' ) ) {
 define( 'WPDEV_STARTER_LOADED', true );
 
 if ( ! defined( 'WPDEV_STARTER_VERSION' )) {
-	define( 'WPDEV_STARTER_VERSION', '1.1.1' );
+	define( 'WPDEV_STARTER_VERSION', '1.1.2' );
 }
 if ( ! defined( 'WPDEV_STARTER_PLUGIN_FILE' )) {
 	define( 'WPDEV_STARTER_PLUGIN_FILE', __FILE__ );

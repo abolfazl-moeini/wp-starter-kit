@@ -525,7 +525,7 @@ abstract class Base_Admin_Page {
 	 */
 	public function add_menu_page() {
 
-		if ( class_exists( 'WPDev\\Modules\\MenuBuilder\\Menu_Registry' ) ) {
+		if ( class_exists( \WPDevFramework\Modules\MenuBuilder\Menu_Registry::class ) ) {
 			\WPDevFramework\Modules\MenuBuilder\Menu_Registry::register(
 				$this->id,
 				array(
@@ -537,7 +537,7 @@ abstract class Base_Admin_Page {
 			);
 		}
 
-		if ( class_exists( 'WPDev\\Core\\Capabilities\\Capability_Registry' ) ) {
+		if ( class_exists( \WPDevFramework\Core\Capabilities\Capability_Registry::class ) ) {
 			\WPDevFramework\Core\Capabilities\Capability_Registry::register_page( $this->id, $this->supported_panels );
 		}
 
@@ -593,6 +593,17 @@ abstract class Base_Admin_Page {
 			$this->edit = true;
 
 		} // end if;
+
+		if ( function_exists( 'wpdev_normalize_brand_menu_slug' ) ) {
+			$this->parent = wpdev_normalize_brand_menu_slug( $this->parent );
+		}
+
+		if ( function_exists( 'wpdev_get_brand_menu_slug' ) && function_exists( 'wpdev_ensure_brand_menu' ) ) {
+			$brand_slug = wpdev_get_brand_menu_slug();
+			if ( '' !== $brand_slug && (string) $this->parent === $brand_slug ) {
+				wpdev_ensure_brand_menu( $brand_slug );
+			}
+		}
 
 		return add_submenu_page(
 			$this->parent,

@@ -1,6 +1,6 @@
 {
   "name": "@wpdev/standalone-build",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Standalone plugin assemble/deploy pipeline with optional Profile S AST obfuscation",
   "type": "module",
   "license": "MIT",

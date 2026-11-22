@@ -645,6 +645,9 @@ function wp_kses_post($text) { return $text; }
 function wp_unslash($text) { return $text; }
 function is_admin() { return true; }
 function is_multisite() { return false; }
+function trailingslashit($string) { return rtrim((string)$string, "/\\x5c") . "/"; }
+function untrailingslashit($string) { return rtrim((string)$string, "/\\x5c"); }
+function wp_normalize_path($path) { return str_replace(chr(92), '/', (string)$path); }
 function admin_url($path = '') { return 'http://localhost/wp-admin/' . $path; }
 function home_url($path = '') { return 'http://localhost/' . ltrim($path, '/'); }
 function site_url($path = '') { return 'http://localhost/' . ltrim($path, '/'); }
@@ -729,6 +732,25 @@ function plugins_url($path = '', $plugin = '') { return 'http://localhost/wp-con
 function add_shortcode($tag, $callback) { return true; }
 function do_shortcode($content) { return $content; }
 function shortcode_atts($pairs, $atts, $shortcode = '') { return $pairs; }
+function current_user_can($cap = '', ...$args) { return true; }
+function is_user_logged_in() { return true; }
+function get_current_user_id() { return 1; }
+function wp_get_current_user() { return (object)['ID' => 1]; }
+function wp_upload_dir($time = null, $create_dir = true, $refresh_cache = false) {
+    $dir = sys_get_temp_dir() . '/wp-uploads';
+    return [
+        'path' => $dir,
+        'url' => 'http://localhost/wp-content/uploads',
+        'subdir' => '',
+        'basedir' => $dir,
+        'baseurl' => 'http://localhost/wp-content/uploads',
+        'error' => false,
+    ];
+}
+function wp_mkdir_p($target) {
+    if (!is_dir($target)) { @mkdir($target, 0777, true); }
+    return true;
+}
 
 $main_file = '${extractedPlugin}/${consumer}.php';
 if (!file_exists($main_file)) {
@@ -777,6 +799,19 @@ if (isset($wp_actions['init'])) {
             exit(5);
         }
         call_user_func($cb);
+    }
+}
+
+$lifecycle_hooks = ['wpdev_load', 'wpdev_admin_pages', 'admin_menu'];
+foreach ($lifecycle_hooks as $l_hook) {
+    if (isset($wp_actions[$l_hook])) {
+        foreach ($wp_actions[$l_hook] as $cb) {
+            if (!is_callable($cb)) {
+                echo "ERROR: Uncallable callback registered on '{$l_hook}'\n";
+                exit(5);
+            }
+            call_user_func($cb);
+        }
     }
 }
 

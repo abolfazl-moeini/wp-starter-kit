@@ -56,10 +56,10 @@ test("Test Tiers: validateCanonicalTestRegistry validates disjoint tier partitio
   const val = validateCanonicalTestRegistry(testsDir, contentRoot);
   assert.equal(val.valid, true, `Registry must be valid: ${val.reason}`);
   assert.equal(val.tiers.meta, 1);
-  assert.equal(val.tiers.unit, 33);
+  assert.equal(val.tiers.unit, 34);
   assert.equal(val.tiers.contract, 50);
   assert.equal(val.tiers.integration, 2);
-  assert.equal(val.totalTests, 86);
+  assert.equal(val.totalTests, 87);
 });
 
 test("external artifact tests bind from the filename and build source stays product-agnostic", async () => {

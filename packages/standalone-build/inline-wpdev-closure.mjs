@@ -36,6 +36,15 @@ const REQUIRED_WPDEV_MODULE_FILES = [
   "modules/core/dependencies/berlindb/core/src/Database/Queries/Compare.php",
   "modules/core/dependencies/berlindb/core/src/Database/Queries/Date.php",
   "modules/core/dependencies/berlindb/core/src/Database/Queries/Meta.php",
+  // PSR Log Core Dependencies
+  "modules/core/dependencies/psr/log/src/AbstractLogger.php",
+  "modules/core/dependencies/psr/log/src/InvalidArgumentException.php",
+  "modules/core/dependencies/psr/log/src/LoggerAwareInterface.php",
+  "modules/core/dependencies/psr/log/src/LoggerAwareTrait.php",
+  "modules/core/dependencies/psr/log/src/LoggerInterface.php",
+  "modules/core/dependencies/psr/log/src/LoggerTrait.php",
+  "modules/core/dependencies/psr/log/src/LogLevel.php",
+  "modules/core/dependencies/psr/log/src/NullLogger.php",
   // Database engine
   "modules/core/src/Database/engine/class-base.php",
   "modules/core/src/Database/engine/class-table.php",
@@ -1737,14 +1746,14 @@ if (!$wpdev_is_host_framework_active) {
 }
 
 if (!$wpdev_is_host_framework_active) {
-    if (class_exists('\\WPDevFramework\\Core\\Module_Loader')) {
+    if (class_exists(\\WPDevFramework\\Core\\Module_Loader::class)) {
         $closure_modules_dir = __DIR__ . '/modules';
         if (is_dir($closure_modules_dir)) {
             $module_dirs = glob($closure_modules_dir . '/*', GLOB_ONLYDIR);
             if (is_array($module_dirs)) {
                 foreach ($module_dirs as $m_dir) {
                     $m_slug = basename($m_dir);
-                    if (method_exists('\\WPDevFramework\\Core\\Module_Loader', 'has') && \\WPDevFramework\\Core\\Module_Loader::has($m_slug)) {
+                    if (method_exists(\\WPDevFramework\\Core\\Module_Loader::class, 'has') && \\WPDevFramework\\Core\\Module_Loader::has($m_slug)) {
                         continue;
                     }
                     if (isset(\\WPDevFramework\\Core\\Module_Loader::all()[$m_slug])) {
@@ -1760,10 +1769,10 @@ if (!$wpdev_is_host_framework_active) {
         }
     }
 
-    if (class_exists('WPDevFramework\\\\Core\\\\Module_Autoloader')) {
+    if (class_exists(\\WPDevFramework\\Core\\Module_Autoloader::class)) {
         \\WPDevFramework\\Core\\Module_Autoloader::init();
     }
-    if (class_exists('WPDevFramework\\\\Core\\\\Legacy_Shim_Autoloader')) {
+    if (class_exists(\\WPDevFramework\\Core\\Legacy_Shim_Autoloader::class)) {
         \\WPDevFramework\\Core\\Legacy_Shim_Autoloader::init();
     }
 }
@@ -1810,7 +1819,7 @@ if (!defined('WPDEV_BOOTSTRAP_FILE') && !$wpdev_is_host_framework_active) {
 
     if (!function_exists('wpdev_services')) {
         function wpdev_services($id = null) {
-            if (class_exists('\\WPDevFramework\\Core\\Service_Registry')) {
+            if (class_exists(\\WPDevFramework\\Core\\Service_Registry::class)) {
                 return null === $id ? \\WPDevFramework\\Core\\Service_Registry::all() : \\WPDevFramework\\Core\\Service_Registry::get($id);
             }
             return null;
@@ -1843,19 +1852,19 @@ if (!defined('WPDEV_BOOTSTRAP_FILE') && !$wpdev_is_host_framework_active) {
         class WPDev_Standalone_Container {
             public $tables = array();
             public function __get($name) {
-                if ('settings' === $name && class_exists('\\WPDevFramework\\Settings')) {
+                if ('settings' === $name && class_exists(\\WPDevFramework\\Settings::class)) {
                     return \\WPDevFramework\\Settings::get_instance();
                 }
-                if ('scripts' === $name && class_exists('\\WPDevFramework\\Scripts')) {
+                if ('scripts' === $name && class_exists(\\WPDevFramework\\Scripts::class)) {
                     return \\WPDevFramework\\Scripts::get_instance();
                 }
-                if ('notices' === $name && class_exists('\\WPDevFramework\\Admin_Notices')) {
+                if ('notices' === $name && class_exists(\\WPDevFramework\\Admin_Notices::class)) {
                     return \\WPDevFramework\\Admin_Notices::get_instance();
                 }
-                if ('helper' === $name && class_exists('\\WPDevFramework\\Helper')) {
+                if ('helper' === $name && class_exists(\\WPDevFramework\\Helper::class)) {
                     return \\WPDevFramework\\Helper::get_instance();
                 }
-                if ('currents' === $name && class_exists('\\WPDevFramework\\Current')) {
+                if ('currents' === $name && class_exists(\\WPDevFramework\\Current::class)) {
                     return \\WPDevFramework\\Current::get_instance();
                 }
                 return null;
@@ -1882,10 +1891,10 @@ if (!defined('WPDEV_BOOTSTRAP_FILE') && !$wpdev_is_host_framework_active) {
 
 
 if (!$wpdev_is_host_framework_active) {
-    if (class_exists('\\WPDevFramework\\Core\\Bounded_View_Root_Registry', false)) {
+    if (class_exists(\\WPDevFramework\\Core\\Bounded_View_Root_Registry::class, false)) {
         \\WPDevFramework\\Core\\Bounded_View_Root_Registry::register('closure-views', __DIR__ . '/views', 'internal-private');
     }
-    if (class_exists('\\WPDevFramework\\Core\\Module_View_Registry', false)) {
+    if (class_exists(\\WPDevFramework\\Core\\Module_View_Registry::class, false)) {
         \\WPDevFramework\\Core\\Module_View_Registry::register('closure-root', __DIR__ . '/views');
     }
 }
@@ -1893,16 +1902,16 @@ if (!$wpdev_is_host_framework_active) {
 if (!defined('WPDEV_BOOTSTRAP_FILE') && !$wpdev_is_host_framework_active) {
     if (!function_exists('wpdev_get_version')) {
         function wpdev_get_version() {
-            return defined('WPDEV_VERSION') ? WPDEV_VERSION : (class_exists('\\WPDev') ? \\WPDev::VERSION : '2.13.11');
+            return defined('WPDEV_VERSION') ? WPDEV_VERSION : (class_exists(\\WPDev::class) ? \\WPDev::VERSION : '2.13.11');
         }
     }
 
     if (!function_exists('wpdev_boot_closure_lifecycle')) {
         function wpdev_boot_closure_lifecycle() {
-            if (class_exists('\\WPDevFramework\\Light_Ajax')) {
+            if (class_exists(\\WPDevFramework\\Light_Ajax::class)) {
                 \\WPDevFramework\\Light_Ajax::get_instance();
             }
-            if (class_exists('\\WPDevFramework\\Ajax')) {
+            if (class_exists(\\WPDevFramework\\Ajax::class)) {
                 \\WPDevFramework\\Ajax::get_instance();
             }
             if (!did_action('wpdev_load')) {
@@ -1917,29 +1926,29 @@ if (!defined('WPDEV_BOOTSTRAP_FILE') && !$wpdev_is_host_framework_active) {
         }
         if (function_exists('add_action')) {
             add_action('plugins_loaded', function() {
-                if (class_exists('\\WPDevFramework\\Light_Ajax')) {
+                if (class_exists(\\WPDevFramework\\Light_Ajax::class)) {
                     \\WPDevFramework\\Light_Ajax::get_instance();
                 }
-                if (class_exists('\\WPDevFramework\\Ajax')) {
+                if (class_exists(\\WPDevFramework\\Ajax::class)) {
                     \\WPDevFramework\\Ajax::get_instance();
                 }
             }, 1);
             add_action('plugins_loaded', 'wpdev_boot_closure_lifecycle', 20);
             add_action('init', function() {
                 wpdev_boot_closure_lifecycle();
-                if (function_exists('wp_script_is') && class_exists('\\WPDevFramework\\Scripts')) {
+                if (function_exists('wp_script_is') && class_exists(\\WPDevFramework\\Scripts::class)) {
                     \\WPDevFramework\\Scripts::ensure_defaults_registered();
                 }
             }, 1);
             add_action('admin_enqueue_scripts', function() {
-                if (function_exists('wp_script_is') && class_exists('\\WPDevFramework\\Scripts')) {
+                if (function_exists('wp_script_is') && class_exists(\\WPDevFramework\\Scripts::class)) {
                     \\WPDevFramework\\Scripts::ensure_defaults_registered();
                 }
             }, 1);
             if (function_exists('did_action') && (did_action('plugins_loaded') > 0 || did_action('init') > 0)) {
                 if (!defined('WP_SANDBOX_SCRAPING') || !WP_SANDBOX_SCRAPING) {
                     wpdev_boot_closure_lifecycle();
-                    if (function_exists('wp_script_is') && class_exists('\\WPDevFramework\\Scripts')) {
+                    if (function_exists('wp_script_is') && class_exists(\\WPDevFramework\\Scripts::class)) {
                         \\WPDevFramework\\Scripts::ensure_defaults_registered();
                     }
                 }
