@@ -68,12 +68,21 @@ final class TokenHarvester {
      * Invalidate cached tokens on theme switch, update, or Global Styles change.
      */
     public static function invalidate(): void {
-        if (function_exists('update_option')) {
-            $gen = (int) (function_exists('get_option') ? get_option('wpdev_ps_token_generation', 1) : 1);
-            update_option('wpdev_ps_token_generation', $gen + 1);
+        static $is_invalidating = false;
+        if ($is_invalidating) {
+            return;
         }
-        if (function_exists('delete_transient')) {
-            delete_transient(self::get_cache_key());
+        $is_invalidating = true;
+        try {
+            if (function_exists('update_option')) {
+                $gen = (int) (function_exists('get_option') ? get_option('wpdev_ps_token_generation', 1) : 1);
+                update_option('wpdev_ps_token_generation', $gen + 1);
+            }
+            if (function_exists('delete_transient')) {
+                delete_transient(self::get_cache_key());
+            }
+        } finally {
+            $is_invalidating = false;
         }
     }
 

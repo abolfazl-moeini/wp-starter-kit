@@ -2,6 +2,15 @@
 /**
  * Fail-closed release artifact audit for wp-starter-kit consumer plugins.
  *
+ * NOTE (plan 02 §1.2): this is the Phase-A *static* auditor (out-of-pipeline
+ * ZIPs, dev-vendor leakage, php -l, DocBlock, coexistence). The canonical
+ * Phase-B *runtime behavior* gate is `lydian release-gate --config
+ * release-gate.yaml --format wpdev-receipt-v2` with driver `wp-runtime`,
+ * which installs the exact dist/*.zip in a clean WP and asserts
+ * `running_build_id` + empty debug.log. Both gates must pass; this file
+ * never replaces the Lydian engine — it feeds the same
+ * artifact_digest/running_build_id contract.
+ *
  * Why this gate exists (proven production incidents):
  *
  * 1. Out-of-pipeline ZIPs reached production. A consumer ZIP was produced by
@@ -136,19 +145,30 @@ function resolveArtifactRoot(extractDir) {
   return extractDir;
 }
 
-function walkFiles(root, base = "") {
+function walkFiles(root) {
   const out = [];
-  let entries;
-  try {
-    entries = readdirSync(root, { withFileTypes: true });
-  } catch {
-    return out;
-  }
-  for (const entry of entries) {
-    const rel = base ? `${base}/${entry.name}` : entry.name;
-    if (entry.isSymbolicLink()) continue;
-    if (entry.isDirectory()) out.push(...walkFiles(path.join(root, entry.name), rel));
-    else if (entry.isFile()) out.push(rel);
+  const stack = [{ dir: root, rel: "" }];
+  while (stack.length > 0) {
+    const item = stack.pop();
+    if (!item) continue;
+    const { dir, rel } = item;
+    let entries;
+    try {
+      entries = readdirSync(dir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const entry of entries) {
+      if (entry.isSymbolicLink()) continue;
+      const childRel = rel ? `${rel}/${entry.name}` : entry.name;
+      const childDir = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        if (entry.name === "node_modules" || entry.name === ".git") continue;
+        stack.push({ dir: childDir, rel: childRel });
+      } else if (entry.isFile()) {
+        out.push(childRel);
+      }
+    }
   }
   return out;
 }
@@ -507,6 +527,15 @@ function auditCoexistence(root, artifactSymbols, artifactAliasUsages, pluginsDir
       if (path.resolve(dir) === path.resolve(root) || base === path.basename(root)) return false;
       // Skip dev/source pairs of the same plugin (e.g. 'sample-plugin-dev' vs 'sample-plugin')
       if (base.replace(/-dev$/, "") === currentSlug.replace(/-dev$/, "")) return false;
+      const siblingWpdevJson = path.join(dir, "wpdev.json");
+      if (existsSync(siblingWpdevJson)) {
+        try {
+          const cfg = JSON.parse(readFileSync(siblingWpdevJson, "utf8"));
+          if (cfg && cfg.slug === currentSlug) return false;
+        } catch {
+          /* ignore */
+        }
+      }
       // Inlined WPDev framework closure: 'wpdev' is the framework provider being inlined,
       // and runtime guards (!function_exists / !class_exists) ensure non-colliding coexistence.
       if (base === "wpdev" && existsSync(path.join(root, "src/FrameworkClosure"))) return false;

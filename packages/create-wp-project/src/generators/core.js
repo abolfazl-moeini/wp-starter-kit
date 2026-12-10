@@ -308,6 +308,35 @@ export function run(ctx) {
   }
   dirs.push("dev");
 
+  // 13. Declarative release gate (plan 02 §1.2, archetype wp-plugin).
+  //     Every scaffolded plugin ships with `release-gate.yaml` + the
+  //     `release:gate` npm script so the exact dist/*.zip is verified
+  //     in a clean WP via `lydian release-gate --strict-release`.
+  //     Only the slug is interpolated — the rest is the shared contract.
+  files["release-gate.yaml"] = `schema_version: 1
+project: ${answers.slug || cfg.slug || "my-project"}
+artifact:
+  build_cmd: "npm run release"
+  path: "dist/${answers.slug || cfg.slug || "my-project"}-*.zip"
+clean_room:
+  driver: "wp-runtime"
+preflight:
+  require_clean_git: true
+identity_probe:
+  cmd: "wp plugin get ${answers.slug || cfg.slug || "my-project"} --field=version --allow-root"
+scenarios:
+  - id: "wp-zip-structure-and-php-lint"
+    environment: "clean-wp-runtime"
+    kind: "positive"
+    cmd: "find {install_dir} -name '*.php' -print0 | xargs -0 -n1 php -l >/dev/null"
+    expect_exit: 0
+  - id: "wp-zip-no-dev-artifacts"
+    environment: "clean-wp-runtime"
+    kind: "negative"
+    cmd: "test -d {install_dir}/.git -o -d {install_dir}/node_modules"
+    expect_exit: "non-zero"
+`;
+
   return {
     files,
     dirs,
@@ -399,6 +428,7 @@ export const descriptor = {
     ".editorconfig",
     "tsconfig.json",
     "package.json",
+    "release-gate.yaml",
     "assets/stylesheets/**",
     "dev/release/**",
     "dev/rector-*.php",

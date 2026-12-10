@@ -168,6 +168,7 @@ exports[`@wpdev/create-wp-project preset scaffold snapshots (TASK-20) standard p
     "lint:js",
     "prepare",
     "release",
+    "release:gate",
     "test",
     "typecheck",
   ],

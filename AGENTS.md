@@ -306,3 +306,11 @@ npm run release:dist -- --with-docs
 - **Build System Reference:** [`docs/build-system.md`](docs/build-system.md)
 - **Module Authoring Guide:** [`docs/module-guide.md`](docs/module-guide.md)
 - **CLI & Scaffolding Reference:** [`docs/cli-reference.md`](docs/cli-reference.md)
+
+## Release & Testing Invariants (Fail-Closed)
+
+1. **Four-Layer Separation:** Maintain `test:fast` (pure domain logic), `test:contract` (public input to real output/DB without mocking internal boundaries), `test:e2e` (critical Golden Paths on real runtime), and `release:gate` (clean-room verification of the exact packaged artifact).
+2. **Version Bump Before Build-Once Gate:** Synchronize SemVer across all version files FIRST, build the release artifact ONCE, run `release:gate` against that exact artifact (verifying `artifact_digest` and `running_build_id`), and publish that exact artifact without rebuilding.
+3. **Fail-Closed Release Gate:** In `release:gate` and `--strict` CI/ASF stages, zero tests collected, missing required scenario IDs, `skip`, `blocked`, or `coverage_gap` MUST fail the release.
+4. **No Local-Source Consumer Coupling:** Consumer repos must test against packaged/versioned artifacts of internal tools (`lydian`, `ui-level`, `figcp`, `asf-v6`), never absolute local `src/` paths.
+5. **Break the Review Echo Chamber:** Every bug fix or boundary change requires a behavior-level test that failed for the expected reason before the fix (Red-Green) and maps to a concrete scenario ID in review.

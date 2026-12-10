@@ -160,6 +160,8 @@ export function packageJsonForAnswers(answers, features) {
       type: "module",
       scripts: {
         release: "node dev/release/run-release.js",
+        "release:gate":
+          "lydian release-gate --config release-gate.yaml --out release-gate.json --strict-release",
         ...(huskyOn ? { prepare: "husky" } : {}),
         ...e2eScripts,
         ...docsScripts,
@@ -240,6 +242,8 @@ export function packageJsonForAnswers(answers, features) {
       // Build production assets, then package a clean dist/{slug}/ tree.
       // Source is never modified; packaging lives in dev/release/.
       release: "node dev/release/run-release.js",
+      "release:gate":
+        "lydian release-gate --config release-gate.yaml --out release-gate.json --strict-release",
       ...docsScripts,
       ...(huskyOn ? { prepare: "husky" } : {}),
       ...(jsTestVariant === "vitest"
