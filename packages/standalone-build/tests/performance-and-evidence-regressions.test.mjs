@@ -329,9 +329,11 @@ test("Regression 5: computeTreeContentHash concurrent work queue halts immediate
       { stats }
     );
 
-    setTimeout(() => {
-      controller.abort();
-    }, 2);
+    // Abort immediately (same tick), not on a timer: on fast machines the
+    // traversal of 40 tiny files can finish before a timed abort fires,
+    // making the outcome race-dependent. The contract under test is that
+    // no new filesystem operation starts after the signal aborts.
+    controller.abort();
 
     await assert.rejects(
       async () => {
