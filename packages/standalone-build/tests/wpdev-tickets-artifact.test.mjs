@@ -87,6 +87,27 @@ function did_action($h) { return true; }
 function __($t, $d = "default") { return $t; }
 function esc_html__($t, $d = "default") { return $t; }
 function esc_attr__($t, $d = "default") { return $t; }
+function sanitize_key($key) { $k = strtolower((string) $key); return preg_replace('/[^a-z0-9_\-]/', '', $k); }
+function sanitize_text_field($s) { return is_string($s) ? trim(preg_replace('/[\r\n\t ]+/', ' ', strip_tags($s))) : $s; }
+function sanitize_textarea_field($s) { return is_string($s) ? strip_tags($s) : $s; }
+function wp_unslash($v) { return is_array($v) ? array_map('wp_unslash', $v) : stripslashes((string) $v); }
+function esc_html($t) { return htmlspecialchars((string) $t, ENT_QUOTES, 'UTF-8'); }
+function esc_attr($t) { return htmlspecialchars((string) $t, ENT_QUOTES, 'UTF-8'); }
+function esc_url($u) { return trim((string) $u); }
+function is_multisite() { return false; }
+function wp_upload_dir() { $b = sys_get_temp_dir() . '/wpdev-tickets-fixture-uploads'; return array('basedir' => $b, 'baseurl' => 'https://example.com/wp-content/uploads', 'path' => $b, 'url' => 'https://example.com/wp-content/uploads', 'subdir' => '', 'error' => false); }
+function wp_mkdir_p($t) { return is_dir($t) || mkdir($t, 0777, true); }
+function trailingslashit($s) { return rtrim((string) $s, '/\\\\') . '/'; }
+function untrailingslashit($s) { return rtrim((string) $s, '/\\\\'); }
+function home_url($p = '') { return 'https://example.com' . $p; }
+function site_url($p = '') { return 'https://example.com' . $p; }
+function admin_url($p = '') { return 'https://example.com/wp-admin/' . $p; }
+function content_url($p = '') { return 'https://example.com/wp-content' . $p; }
+function wp_normalize_path($p) { return str_replace('\\\\', '/', (string) $p); }
+function sanitize_file_name($n) { return preg_replace('/[^A-Za-z0-9._-]/', '', (string) $n); }
+function wp_json_encode($d) { return json_encode($d); }
+function delete_option($n) { return true; }
+function get_site_option($n, $d = false) { return $d; }
 function get_option($n, $d = false) { return $d; }
 function update_option($n, $v) { return true; }
 function wp_parse_args($args, $defaults = []) { return array_merge($defaults, (array) $args); }
@@ -98,7 +119,25 @@ if (!function_exists('dbDelta')) {
 class FakeWpDb {
     public $prefix = 'wp_';
     public $tickets = 'wp_wpdev_tickets';
+    public $last_error = '';
     public function get_charset_collate() { return 'DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci'; }
+    public function esc_like($s) { return addcslashes((string) $s, '%_\\\\'); }
+    public function esc_sql($s) { return is_array($s) ? array_map(array($this, 'esc_sql'), $s) : addslashes((string) $s); }
+    public function prepare($query, ...$args) {
+        $flat = array();
+        foreach ($args as $a) { if (is_array($a)) { $flat = array_merge($flat, $a); } else { $flat[] = $a; } }
+        $i = 0;
+        return preg_replace_callback('/%([sdf])/', function ($m) use ($flat, &$i) {
+            $v = $flat[$i++] ?? '';
+            return $m[1] === 's' ? "'" . addslashes((string) $v) . "'" : (string) $v;
+        }, $query);
+    }
+    public function query($q) { return 0; }
+    public function get_var($q = null, $x = 0, $y = 0) { return null; }
+    public function get_results($q = null, $output = null) { return array(); }
+    public function get_col($q = null, $x = 0) { return array(); }
+    public function get_row($q = null, $output = null, $y = 0) { return null; }
+    public function suppress_errors($suppress = true) { return false; }
 }
 $GLOBALS['wpdb'] = new FakeWpDb();
 
@@ -164,6 +203,27 @@ function did_action($h) { global $wp_did_actions; return $wp_did_actions[$h] ?? 
 function __($t, $d = "default") { return $t; }
 function esc_html__($t, $d = "default") { return $t; }
 function esc_attr__($t, $d = "default") { return $t; }
+function sanitize_key($key) { $k = strtolower((string) $key); return preg_replace('/[^a-z0-9_\-]/', '', $k); }
+function sanitize_text_field($s) { return is_string($s) ? trim(preg_replace('/[\r\n\t ]+/', ' ', strip_tags($s))) : $s; }
+function sanitize_textarea_field($s) { return is_string($s) ? strip_tags($s) : $s; }
+function wp_unslash($v) { return is_array($v) ? array_map('wp_unslash', $v) : stripslashes((string) $v); }
+function esc_html($t) { return htmlspecialchars((string) $t, ENT_QUOTES, 'UTF-8'); }
+function esc_attr($t) { return htmlspecialchars((string) $t, ENT_QUOTES, 'UTF-8'); }
+function esc_url($u) { return trim((string) $u); }
+function is_multisite() { return false; }
+function wp_upload_dir() { $b = sys_get_temp_dir() . '/wpdev-tickets-fixture-uploads'; return array('basedir' => $b, 'baseurl' => 'https://example.com/wp-content/uploads', 'path' => $b, 'url' => 'https://example.com/wp-content/uploads', 'subdir' => '', 'error' => false); }
+function wp_mkdir_p($t) { return is_dir($t) || mkdir($t, 0777, true); }
+function trailingslashit($s) { return rtrim((string) $s, '/\\\\') . '/'; }
+function untrailingslashit($s) { return rtrim((string) $s, '/\\\\'); }
+function home_url($p = '') { return 'https://example.com' . $p; }
+function site_url($p = '') { return 'https://example.com' . $p; }
+function admin_url($p = '') { return 'https://example.com/wp-admin/' . $p; }
+function content_url($p = '') { return 'https://example.com/wp-content' . $p; }
+function wp_normalize_path($p) { return str_replace('\\\\', '/', (string) $p); }
+function sanitize_file_name($n) { return preg_replace('/[^A-Za-z0-9._-]/', '', (string) $n); }
+function wp_json_encode($d) { return json_encode($d); }
+function delete_option($n) { return true; }
+function get_site_option($n, $d = false) { return $d; }
 function is_admin() { return true; }
 
 require_once "${pluginDir}/vendor/autoload.php";
