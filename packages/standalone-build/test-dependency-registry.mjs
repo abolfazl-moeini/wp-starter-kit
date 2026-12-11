@@ -25,6 +25,21 @@ const STATIC_CANONICAL_TEST_REGISTRY = {
     "releaseSameRun": false,
     "tier": "unit"
   },
+  "artifact-coexistence-audit.test.mjs": {
+    "tools": [
+      "tools/verify-release-artifact.mjs"
+    ],
+    "artifacts": [],
+    "requiredBy": [],
+    "criticality": "normal",
+    "allowedModes": [
+      "affected",
+      "full",
+      "release"
+    ],
+    "releaseSameRun": false,
+    "tier": "unit"
+  },
   "artifact-fixture-helper.test.mjs": {
     "tools": [
       "tools/artifact-fixture-helper.mjs"

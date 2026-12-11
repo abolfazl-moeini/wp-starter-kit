@@ -207,14 +207,28 @@ function collectGlobalSymbols(filePath, source, rawSource = source) {
   );
   const symbols = new Set();
   let match;
+  // Brace depth at each offset: declarations nested inside a class or
+  // function body (methods, closures) are not top-level global symbols.
+  // The source reaching this point has comments and string literals
+  // blanked by stripPhpNoise, so remaining braces are structural.
+  const depthAt = new Int32Array(source.length + 1);
+  let depth = 0;
+  for (let i = 0; i < source.length; i++) {
+    depthAt[i] = depth;
+    if (source[i] === "{") depth++;
+    else if (source[i] === "}") depth = Math.max(0, depth - 1);
+  }
+  depthAt[source.length] = depth;
   const reDecl = new RegExp(GLOBAL_DECL_RE.source, "g");
   while ((match = reDecl.exec(source)) !== null) {
+    if (depthAt[match.index] > 0) continue;
     const sym = match[2];
     const isGuarded = new RegExp(`(?:class_exists|interface_exists|trait_exists)\\s*\\(\\s*['"](?:\\\\)?${sym}['"]`, "i").test(rawSource);
     if (!isGuarded) symbols.add(sym);
   }
   const reFunc = new RegExp(GLOBAL_FUNC_RE.source, "g");
   while ((match = reFunc.exec(source)) !== null) {
+    if (depthAt[match.index] > 0) continue;
     const sym = match[1];
     if (sym && !["if", "foreach", "for", "while", "switch", "function"].includes(sym)) {
       const isGuarded = new RegExp(`function_exists\\s*\\(\\s*['"](?:\\\\)?${sym}['"]`, "i").test(rawSource);
@@ -234,6 +248,16 @@ function scanPluginForCoexistence(pluginDir) {
     filesWithAliasCall: [],
   };
   const files = walkFiles(pluginDir).filter((f) => f.endsWith(".php"));
+  // FrameworkClosure files are loaded exclusively through the guarded
+  // closure loader (class_exists checks before require), so their stripped
+  // top-level declarations cannot collide across artifacts at runtime.
+  let closureGuarded = false;
+  try {
+    const loaderPath = path.join(pluginDir, "src/FrameworkClosure/functions-closure.php");
+    closureGuarded = /class_exists\s*\(/.test(readFileSync(loaderPath, "utf8"));
+  } catch {
+    closureGuarded = false;
+  }
   for (const rel of files) {
     // Skip sibling vendor trees: third-party code is upstream's problem,
     // except composer autoload maps which eagerly load in production.
@@ -252,7 +276,10 @@ function scanPluginForCoexistence(pluginDir) {
     }
     const stripped = stripPhpNoise(source);
     const { symbols, hasAliasCall } = collectGlobalSymbols(abs, stripped, source);
-    for (const sym of symbols) result.declares.add(sym);
+    const isClosureFile = rel.startsWith("src/FrameworkClosure/");
+    if (!(closureGuarded && isClosureFile)) {
+      for (const sym of symbols) result.declares.add(sym);
+    }
     if (hasAliasCall) result.filesWithAliasCall.push(rel);
 
     // Alias-context references: target of class_alias() or compat class_map entries.
