@@ -2287,6 +2287,24 @@ class Plan3_Transformer {
 			$var_decisions     = array();
 			$compact_decisions = array();
 		}
+		// Name-level action map: function-header parameters are emitted through a
+		// separate path than body occurrences, so both must follow the same
+		// decision for a given variable name or the declaration and its uses
+		// diverge (renamed body, preserved parameter) and fatal at runtime.
+		// Explicit per-offset decisions still win inside Case B; this map only
+		// fills header/fallback gaps. Mangle wins on conflict (undeclared
+		// renamed uses are fatal, renamed declarations are not).
+		$var_name_actions = array();
+		foreach ( $var_decisions as $vd ) {
+			$vd_name   = is_array( $vd ) ? ( $vd['var'] ?? null ) : null;
+			$vd_action = is_array( $vd ) ? ( $vd['action'] ?? null ) : $vd;
+			if ( $vd_name === null || $vd_action === null ) {
+				continue;
+			}
+			if ( $vd_action === 'mangle' || ! isset( $var_name_actions[ $vd_name ] ) ) {
+				$var_name_actions[ $vd_name ] = $vd_action;
+			}
+		}
 
 		$tokens = token_get_all( $source );
 		$count  = count( $tokens );
@@ -3401,7 +3419,17 @@ class Plan3_Transformer {
 					}
 					$raw_var_name = substr( $text, 1 );
 					if ( $in_function_header && ! $in_closure_use ) {
-						$output .= $text;
+						// Parameters follow the same rename decision as their body
+						// occurrences (per-offset decision first, then the per-name
+						// action map); preserving here while renaming uses fatals.
+						$h_offset   = $token_offsets[ $i ];
+						$h_decision = isset( $var_decisions[ $h_offset ] ) ? $var_decisions[ $h_offset ] : null;
+						$h_action   = $h_decision !== null ? ( is_array( $h_decision ) ? $h_decision['action'] : $h_decision ) : ( $var_name_actions[ $text ] ?? null );
+						if ( $h_action === 'mangle' && $this->mangle_symbols && ! in_array( $text, self::$reserved_vars, true ) && ! isset( $preserved_vars[ $text ] ) && ! isset( $this->project_global_vars[ $text ] ) ) {
+							$output .= '$_v_' . substr( hash( 'sha256', $this->seed . ':v:' . $text ), 0, 8 );
+						} else {
+							$output .= $text;
+						}
 						continue;
 					}
 
@@ -3433,9 +3461,16 @@ class Plan3_Transformer {
 
 					$scope_id = isset( $token_scopes[ $i ] ) ? $token_scopes[ $i ] : 0;
 					$is_dynamic = ! empty( $dynamic_scopes[ $scope_id ] ) || ! empty( $dynamic_scopes[0] );
+					$name_action = $var_name_actions[ $text ] ?? null;
 					// Without symbol mangling (clean / spaghetti-only modes) local
 					// names must be retained verbatim per the capability model.
-					if ( ! $this->mangle_symbols ||
+					// A per-name preserve/mangle action from the analyzer overrides
+					// the scope heuristic so declarations and uses stay consistent.
+					if ( $name_action === 'preserve' ) {
+						$output .= $text;
+					} elseif ( $name_action === 'mangle' && $this->mangle_symbols && ! in_array( $text, self::$reserved_vars, true ) && ! isset( $preserved_vars[ $text ] ) && ! isset( $this->project_global_vars[ $text ] ) && ! $is_view_file && ! $is_dynamic ) {
+						$output .= '$_v_' . substr( hash( 'sha256', $this->seed . ':v:' . $text ), 0, 8 );
+					} elseif ( ! $this->mangle_symbols ||
 					     in_array( $text, self::$reserved_vars, true ) ||
 					     isset( $preserved_vars[ $text ] ) ||
 					     isset( $this->project_global_vars[ $text ] ) ||
