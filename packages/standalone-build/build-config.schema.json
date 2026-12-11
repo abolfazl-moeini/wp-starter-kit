@@ -31,6 +31,10 @@
       "type": "string",
       "description": "Docker container name used by docker smoke tests. Replaces hardcoded container names."
     },
+    "starterKit": {
+      "type": "string",
+      "description": "Path to the wp-starter-kit root used by the project entrypoint (absolute or relative to the config file). The engine itself never reads this key; project entrypoints resolve the kit location from it instead of hardcoding machine paths."
+    },
     "targets": {
       "type": "object",
       "description": "Build targets keyed by consumer slug. A target may be minimal (e.g. {\"buildProfile\": \"s\"}) — missing fields are filled by convention.",
