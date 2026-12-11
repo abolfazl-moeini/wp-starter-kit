@@ -102,6 +102,28 @@ test("Class Completeness Gate: registry requiredFqcns fails when the file remain
   }
 });
 
+test("Class Completeness Gate: registry requiredFqcns resolves classes under capital Tests directories", async () => {
+  const tmpDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "class-gate-tests-dir-"));
+  const devDir = path.join(tmpDir, "dev-plugin");
+  const stagingPlugin = path.join(tmpDir, "staging-plugin");
+  const source = "<?php namespace Sample\\Modules\\OnlineTest\\Tests; final class TestRegistry {}";
+  await mkdir(path.join(devDir, "src/Modules/OnlineTest/Tests"), { recursive: true });
+  await mkdir(path.join(stagingPlugin, "src/Modules/OnlineTest/Tests"), { recursive: true });
+  await writeFile(path.join(devDir, "src/Modules/OnlineTest/Tests/TestRegistry.php"), source);
+  await writeFile(path.join(stagingPlugin, "src/Modules/OnlineTest/Tests/TestRegistry.php"), source);
+  try {
+    const result = await validateClassCompleteness({
+      devDir,
+      stagingPlugin,
+      consumer: "sample-plugin",
+      registry: { "sample-plugin": { requiredFqcns: ["Sample\\Modules\\OnlineTest\\Tests\\TestRegistry"] } },
+    });
+    assert.equal(result.status, "OK");
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
 test("assemble passes the loaded registry, not the empty legacy registry, into the class completeness gate", async () => {
   const source = await readFile(fileURLToPath(new URL("../assemble-profile-s-candidate.mjs", import.meta.url)), "utf8");
   const pipeline = await readFile(fileURLToPath(new URL("../build-all-standalone-plugins.mjs", import.meta.url)), "utf8");

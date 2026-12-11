@@ -115,12 +115,14 @@ export function shouldPurgeDirectory(relPath, isRoot, dirName) {
     return ROOT_DEV_DIRS.has(lowerName);
   }
 
-  // Nested tests, docker-phpunit, dev-tools are ALWAYS dev artifacts regardless of parent directory
+  // Nested lowercase dev suites are ALWAYS purged regardless of parent
+  // directory. The comparison is intentionally case-sensitive: capitalized
+  // production namespaces such as src/**/Tests are preserved below.
   if (
-    lowerName === "tests" ||
-    lowerName === "unit-tests" ||
-    lowerName === "docker-phpunit" ||
-    lowerName === "dev-tools"
+    dirName === "tests" ||
+    dirName === "unit-tests" ||
+    dirName === "docker-phpunit" ||
+    dirName === "dev-tools"
   ) {
     return true;
   }

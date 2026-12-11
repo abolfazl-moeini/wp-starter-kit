@@ -47,7 +47,7 @@ export async function validateClassCompleteness({ devDir, stagingPlugin, consume
           }
           if ($file->isFile() && $file->getExtension() === 'php') {
               $path = $file->getPathname();
-              if (preg_match('#[\\\\/]tests?[\\\\/]#i', $path)) {
+              if (preg_match('#[\\\\/]tests?[\\\\/]#', $path)) {
                   continue;
               }
               $code = file_get_contents($path);
