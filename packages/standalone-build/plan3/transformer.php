@@ -2319,6 +2319,42 @@ class Plan3_Transformer {
 		$renamed_symbols           = array();
 		$declared_functions_in_file = array();
 		$current_namespace         = '';
+
+		// Function parameter names are never renamed (the header branch emits
+		// them verbatim). Preserving the same names at every body occurrence
+		// guarantees declaration/use agreement even when scope decisions are
+		// unavailable in batch mode. Over-preservation is safe: mangling is
+		// obfuscation, not semantics.
+		$param_var_names = array();
+		for ( $t_idx = 0; $t_idx < $count; $t_idx++ ) {
+			$tok = $tokens[ $t_idx ];
+			if ( ! is_array( $tok ) || ( $tok[0] !== T_FUNCTION && $tok[0] !== T_FN ) ) {
+				continue;
+			}
+			$p = $t_idx + 1;
+			while ( $p < $count && $tokens[ $p ] !== '(' ) {
+				if ( $tokens[ $p ] === ';' || $tokens[ $p ] === '{' ) {
+					break;
+				}
+				$p++;
+			}
+			if ( $p >= $count || $tokens[ $p ] !== '(' ) {
+				continue;
+			}
+			$depth2 = 0;
+			for ( $q = $p; $q < $count; $q++ ) {
+				if ( $tokens[ $q ] === '(' ) {
+					$depth2++;
+				} elseif ( $tokens[ $q ] === ')' ) {
+					$depth2--;
+					if ( $depth2 === 0 ) {
+						break;
+					}
+				} elseif ( is_array( $tokens[ $q ] ) && $tokens[ $q ][0] === T_VARIABLE ) {
+					$param_var_names[ $tokens[ $q ][1] ] = true;
+				}
+			}
+		}
 		$norm_rel_path             = str_replace( '\\', '/', (string) $file_rel_path );
 		$is_view_file              = ( strpos( $norm_rel_path, 'views/' ) !== false || strpos( $norm_rel_path, 'templates/' ) !== false || strpos( $norm_rel_path, 'FrameworkClosure/views/' ) !== false );
 
@@ -3447,6 +3483,10 @@ class Plan3_Transformer {
 					}
 
 					// Case B: Local variable, parameter, global variable, or closure capture
+					if ( isset( $param_var_names[ $text ] ) ) {
+						$output .= $text;
+						continue;
+					}
 					$v_offset   = $token_offsets[ $i ];
 					$v_decision = isset( $var_decisions[ $v_offset ] ) ? $var_decisions[ $v_offset ] : null;
 					if ( $v_decision !== null ) {
