@@ -126,6 +126,7 @@ const BUILD_CONFIG_TOP_LEVEL_KEYS = new Set([
   "functionPrefix",
   "pipelineTestModeEnvVar",
   "dockerContainerName",
+  "starterKit",
   "targets",
   "impactTargets",
 ]);
@@ -184,6 +185,9 @@ export function validateBuildConfig(raw) {
   }
   if (raw.dockerContainerName !== undefined && typeof raw.dockerContainerName !== "string") {
     failInvalid("dockerContainerName must be a string");
+  }
+  if (raw.starterKit !== undefined && typeof raw.starterKit !== "string") {
+    failInvalid("starterKit must be a string");
   }
   if (raw.targets !== undefined) {
     assertPlainObject(raw.targets, "targets");
