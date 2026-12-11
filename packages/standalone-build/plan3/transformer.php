@@ -2700,7 +2700,10 @@ class Plan3_Transformer {
 									$const_ref_target = ( ! $is_after_dc ) ? $this->resolve_class_reference( $t[1], $current_namespace, $file_use_map ) : null;
 									if ( $const_ref_target !== null ) {
 										$target = ltrim( $const_ref_target, '\\' );
-										if ( ( $this->flatten_namespaces && ! empty( $current_namespace ) && ! $keep_namespace ) || strpos( $target, '\\' ) !== false ) {
+										// A global (mangled) target has no backslash; inside a retained
+										// namespace it must still be emitted fully qualified, otherwise
+										// PHP resolves it relative to the current namespace.
+										if ( ( $this->flatten_namespaces && ! empty( $current_namespace ) && ! $keep_namespace ) || strpos( $target, '\\' ) !== false || ! empty( $current_namespace ) ) {
 											$output .= '\\' . $target;
 										} else {
 											$output .= $target;
@@ -3286,7 +3289,10 @@ class Plan3_Transformer {
 							if ( ! empty( $current_namespace ) && $keep_namespace && strpos( $target, '\\' ) === false ) {
 								$output .= '\\' . ltrim( $target, '\\' );
 							} else {
-								$emit_global = $this->flatten_namespaces && ! empty( $current_namespace ) && ! $is_declaration && ! $keep_namespace;
+								// A global (mangled) target inside any namespace must be
+								// emitted fully qualified, not just under flatten/keep modes.
+								$emit_global = ( $this->flatten_namespaces && ! empty( $current_namespace ) && ! $is_declaration && ! $keep_namespace )
+									|| ( ! empty( $current_namespace ) && ! $is_declaration && strpos( $target, '\\' ) === false );
 								$output .= $emit_global ? ( '\\' . ltrim( $target, '\\' ) ) : $target;
 							}
 							continue;

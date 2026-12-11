@@ -834,3 +834,87 @@ class Box {
   }
 });
 
+test("Plan 3: class constant fetch across namespaces rewrites to the fully qualified mangled target", async () => {
+  const service = `<?php
+namespace Acme\\Service;
+
+final class AttachmentService {
+    public const DOWNLOAD_ACTION = 'attachment_download';
+}
+`;
+  const handler = `<?php
+namespace Acme\\Admin;
+
+use Acme\\Service\\AttachmentService;
+
+final class Handler {
+    public const ACTION = AttachmentService::DOWNLOAD_ACTION;
+
+    public static function action() {
+        return AttachmentService::DOWNLOAD_ACTION;
+    }
+
+    public static function selfAction() {
+        return self::ACTION;
+    }
+}
+`;
+  // __METHOD__ in a sibling file retains the whole Acme\\Admin namespace
+  // (mirrors production plugins whose Admin namespace stays retained while
+  // the Service namespace is flattened to global mangled symbols).
+  const registrar = `<?php
+namespace Acme\\Admin;
+
+final class Registrar {
+    public static function id() {
+        return __METHOD__;
+    }
+}
+`;
+  const flagSets = [
+    ["--flatten=1", "--mangle=1", "--strip-comments=1", "--framework-flatten=1", "--framework-mangle=1", "--framework-strip=1"],
+    ["--flatten=0", "--mangle=1", "--strip-comments=1", "--framework-flatten=0", "--framework-mangle=1", "--framework-strip=1"],
+  ];
+  for (const flags of flagSets) {
+    const tempDir = await mkdtemp(path.join(os.tmpdir(), "plan3-const-fetch-"));
+    const mapFile = path.join(tempDir, "symbol-map.json");
+    try {
+      const svcPath = path.join(tempDir, "src/Service/AttachmentService.php");
+      const handlerPath = path.join(tempDir, "src/Admin/Handler.php");
+      const registrarPath = path.join(tempDir, "src/Admin/Registrar.php");
+      await mkdir(path.dirname(svcPath), { recursive: true });
+      await mkdir(path.dirname(handlerPath), { recursive: true });
+      await writeFile(svcPath, service, "utf8");
+      await writeFile(handlerPath, handler, "utf8");
+      await writeFile(registrarPath, registrar, "utf8");
+
+      await execFileAsync("php", [TRANSFORMER_PHP, "--dump-map", tempDir, mapFile, "seed-const-fetch", ...flags]);
+      await execFileAsync("php", [TRANSFORMER_PHP, "--batch", tempDir, mapFile, "seed-const-fetch", "", ...flags]);
+
+      const runnerPath = path.join(tempDir, "runner.php");
+      await writeFile(
+        runnerPath,
+        `<?php
+$before = get_declared_classes();
+require '${svcPath}';
+require '${handlerPath}';
+$handlerClass = null;
+foreach (array_diff(get_declared_classes(), $before) as $cls) {
+    if (str_ends_with(strtolower($cls), 'handler')) { $handlerClass = $cls; break; }
+}
+if ($handlerClass === null) { fwrite(STDERR, "handler class not declared\\n"); exit(2); }
+echo $handlerClass::ACTION . "|" . $handlerClass::action() . "|" . $handlerClass::selfAction() . "\\n";
+`,
+        "utf8"
+      );
+      const { stdout } = await execFileAsync("php", [runnerPath]);
+      assert.ok(
+        stdout.includes("attachment_download|attachment_download|attachment_download"),
+        `Cross-namespace const fetch must resolve after transform (flags ${flags.join(" ")}), got: ${stdout}`
+      );
+    } finally {
+      await rm(tempDir, { recursive: true, force: true });
+    }
+  }
+});
+
