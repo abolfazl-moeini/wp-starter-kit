@@ -84,3 +84,35 @@ require_once __DIR__ . '/modules/class-limitations.php';
   const fatals = await coexistenceFatals(artifact, pluginsDir);
   assert.equal(fatals.length, 0, `Loader-guarded closure symbols must not be flagged: ${JSON.stringify(fatals)}`);
 });
+
+async function scopingFatals(t, { straussPackages, vendorScoping }) {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "scoping-audit-"));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const root = path.join(tmp, "plugin-x");
+  fs.mkdirSync(path.join(root, "vendor/nyholm/psr7/src"), { recursive: true });
+  fs.writeFileSync(path.join(root, "vendor/nyholm/psr7/src/Factory.php"), "<?php class Factory {}", "utf8");
+  fs.writeFileSync(path.join(root, "artifact-manifest.json"), JSON.stringify({ manifestDigest: "dummy" }), "utf8");
+  fs.writeFileSync(
+    path.join(root, "composer.json"),
+    JSON.stringify({ name: "test/plugin", extra: { strauss: { target_directory: "vendor-prefixed", packages: straussPackages } } }),
+    "utf8"
+  );
+  fs.writeFileSync(
+    path.join(root, "wpdev.json"),
+    JSON.stringify({ slug: "plugin-x", features: { vendorScoping } }),
+    "utf8"
+  );
+  const report = await auditArtifact(root, { skipLint: true, allowUnmanifested: true });
+  return report.fatals.filter((f) => f.check === "scoping");
+}
+
+test("scoping: empty strauss packages list does not demand vendor-prefixed", async (t) => {
+  const fatals = await scopingFatals(t, { straussPackages: [], vendorScoping: "on" });
+  assert.equal(fatals.length, 0, `Empty packages list means nothing is configured for prefixing: ${JSON.stringify(fatals)}`);
+});
+
+test("scoping: configured packages without vendor-prefixed output still fail", async (t) => {
+  const fatals = await scopingFatals(t, { straussPackages: ["nyholm/psr7"], vendorScoping: "on" });
+  assert.ok(fatals.length > 0, "Configured scoping packages must produce vendor-prefixed/autoload.php");
+  assert.match(fatals[0].message, /vendor-prefixed/);
+});

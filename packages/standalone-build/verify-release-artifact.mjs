@@ -442,17 +442,17 @@ function auditArtifactTree(root, { artifactSlug }) {
   let needsPrefix = false;
   let prefixTarget = "vendor-prefixed";
   try {
-    if (existsSync(wpdevJsonPath)) {
-      const wpdevJson = JSON.parse(readFileSync(wpdevJsonPath, "utf8"));
-      if (wpdevJson?.features?.vendorScoping === "on") needsPrefix = true;
-    }
     const compPath = path.join(root, "composer.json");
     if (existsSync(compPath)) {
       const comp = JSON.parse(readFileSync(compPath, "utf8"));
       const strauss = comp?.extra?.strauss;
-      if (strauss?.target_directory) {
+      // Strauss only runs for explicitly configured packages. An empty
+      // packages list (the scaffold default) means nothing is configured
+      // for prefixing, so vendor-prefixed output is not demanded; the
+      // shipped vendor tree then carries only first-party/wpdev code.
+      if (Array.isArray(strauss?.packages) && strauss.packages.length > 0) {
         needsPrefix = true;
-        prefixTarget = strauss.target_directory;
+        prefixTarget = strauss.target_directory || prefixTarget;
       }
     }
   } catch {
