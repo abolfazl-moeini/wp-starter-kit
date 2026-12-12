@@ -880,9 +880,41 @@ export async function assembleProfileSCandidate(options = {}) {
       stagedCandidateZip,
       zipSha256,
     ]);
-    console.log("==> Harness preparation gate verified:", JSON.parse(harnessRes.stdout).status);
+    const harnessStatus = JSON.parse(harnessRes.stdout).status;
+    if (harnessStatus !== "prepared-unexercised") {
+      throw new Error(`Harness preparation gate did not report prepared-unexercised (got: ${harnessStatus})`);
+    }
+    console.log("==> Harness preparation gate verified:", harnessStatus);
 
-    // 10. Publication: ONLY publish to outputDir after ALL gates pass!
+    // 10. Fail-closed artifact audit on the STAGED bytes, before any public
+    // output is touched. A fatal here must leave the previous published ZIP
+    // and directory byte-identical. (Previously this audit ran after the
+    // rename, so a rejected candidate replaced the last good release.)
+    let artifactAuditStatus = "skipped-diagnostic";
+    if (!options.skipArtifactAudit) {
+      console.log("==> 10. Running fail-closed artifact audit on staged ZIP...");
+      const { auditArtifact } = await import("./verify-release-artifact.mjs");
+      const audit = await auditArtifact(stagedCandidateZip, {
+        pluginsDir: pluginsDirArg || null,
+        phpBin: targetInterpreter.bin,
+      });
+      if (!audit.passed) {
+        const lines = audit.fatals.map((f) => `  [FATAL:${f.check}] ${f.message}`);
+        throw new Error(
+          `Staged artifact failed release audit (${audit.fatals.length} fatal) — publication refused, previous outputs preserved:\n${lines.join("\n")}`
+        );
+      }
+      for (const w of audit.warnings) {
+        console.warn(`==> [AUDIT WARN:${w.check}] ${w.message}`);
+      }
+      artifactAuditStatus = "passed";
+      console.log("==> Artifact audit passed ✅");
+    }
+
+    // 11. Publication: ONLY publish to the public output after ALL gates
+    // (parity, black-box probes, harness preparation, release audit) pass
+    // on the exact staged bytes. Recheck the staged digest immediately
+    // before the rename so the published ZIP is the audited ZIP.
     const prePublishBytes = await readFile(stagedCandidateZip);
     const prePublishSha = crypto.createHash("sha256").update(prePublishBytes).digest("hex");
     if (prePublishSha !== zipSha256) {
@@ -894,47 +926,47 @@ export async function assembleProfileSCandidate(options = {}) {
     const outputZip = path.join(outputDir, targetArtifactName);
     if (!skipZip) {
       const tempPublishZip = path.join(outputDir, `.${targetArtifactName}.tmp-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`);
-      await copyFile(stagedCandidateZip, tempPublishZip);
-      await fs.promises.rename(tempPublishZip, outputZip);
+      try {
+        await copyFile(stagedCandidateZip, tempPublishZip);
+        await fs.promises.rename(tempPublishZip, outputZip);
+      } catch (publishErr) {
+        await rm(tempPublishZip, { force: true }).catch(() => {});
+        throw publishErr;
+      }
       console.log(`==> Published verified candidate to: ${outputZip}`);
     } else {
+      // No-final-ZIP mode: remove any stale public ZIP only now that the
+      // directory candidate has passed every gate.
       if (fs.existsSync(outputZip)) {
         await rm(outputZip, { force: true });
       }
       console.log("==> skipZip: verified candidate ZIP was not published");
     }
 
-    // 10b. Fail-closed artifact audit (provenance, dev vendor purge, autoload
-    // integrity, Strauss scoping, cross-plugin symbol coexistence). Closes the
-    // two proven production incidents documented in verify-release-artifact.mjs:
-    // out-of-pipeline ZIPs and the alias-before-declaration activation fatal.
-    if (!skipZip && !options.skipArtifactAudit) {
-      console.log("==> 10b. Running fail-closed artifact audit on published ZIP...");
-      const { auditArtifact } = await import("./verify-release-artifact.mjs");
-      const audit = await auditArtifact(outputZip, {
-        pluginsDir: pluginsDirArg || null,
-        phpBin: targetInterpreter.bin,
-      });
-      if (!audit.passed) {
-        const lines = audit.fatals.map((f) => `  [FATAL:${f.check}] ${f.message}`);
-        throw new Error(
-          `Published artifact failed release audit (${audit.fatals.length} fatal) — refusing to hand over a broken ZIP:\n${lines.join("\n")}`
-        );
-      }
-      for (const w of audit.warnings) {
-        console.warn(`==> [AUDIT WARN:${w.check}] ${w.message}`);
-      }
-      console.log("==> Artifact audit passed ✅");
-    }
-
     const targetDir = path.join(outputDir, artifactRootName);
     if (emitDistDir) {
       const tempTargetDir = path.join(outputDir, `.${consumer}.dist-tmp-${Date.now()}`);
+      const backupTargetDir = path.join(outputDir, `.${consumer}.dist-old-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`);
       await cp(stagingPlugin, tempTargetDir, { recursive: true });
-      if (fs.existsSync(targetDir)) {
-        await rm(targetDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
+      let backedUp = false;
+      try {
+        if (fs.existsSync(targetDir)) {
+          await fs.promises.rename(targetDir, backupTargetDir);
+          backedUp = true;
+        }
+        await fs.promises.rename(tempTargetDir, targetDir);
+      } catch (swapErr) {
+        // Restore the previous directory byte-identically on swap failure.
+        if (backedUp && !fs.existsSync(targetDir) && fs.existsSync(backupTargetDir)) {
+          await fs.promises.rename(backupTargetDir, targetDir).catch(() => {});
+          backedUp = false;
+        }
+        await rm(tempTargetDir, { recursive: true, force: true }).catch(() => {});
+        throw swapErr;
       }
-      await fs.promises.rename(tempTargetDir, targetDir);
+      if (backedUp) {
+        await rm(backupTargetDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 }).catch(() => {});
+      }
     }
 
     const result = {
@@ -959,7 +991,9 @@ export async function assembleProfileSCandidate(options = {}) {
         status: "passed",
         probesPassed: verifyReport.testsPassed,
         probesFailed: 0,
-        harnessStatus: JSON.parse(harnessRes.stdout).status,
+        harnessStatus,
+        artifactAudit: artifactAuditStatus,
+        auditedZipSha256: zipSha256,
       },
       status: "experimental-candidate-assembled",
     };

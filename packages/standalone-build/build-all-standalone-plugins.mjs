@@ -1019,16 +1019,33 @@ export async function syncDistToDeployArtifacts(distDir, options = {}) {
   const destDir = resolveDeployArtifactsDir(contentRoot, options);
   const synced = [];
   const skipped = [];
+  const mismatched = [];
+  // Digest-bound mirroring: when the caller supplies the committed receipts'
+  // ZIP digests, only artifacts whose bytes match a committed digest are
+  // mirrored. Stale or foreign ZIPs in dist are recorded as mismatched
+  // (retryable delivery work) instead of being promoted silently.
+  const expectedDigests = Array.isArray(options.expectedZipSha256) && options.expectedZipSha256.length > 0
+    ? new Set(options.expectedZipSha256.map((d) => String(d).toLowerCase()))
+    : null;
   const zipFiles = fs.existsSync(distDir)
     ? fs.readdirSync(distDir).filter((f) => f.endsWith(".zip") && !f.startsWith(".") && !f.includes(".tmp-"))
     : [];
   if (destDir) {
     for (const zip of zipFiles) {
-      const res = await atomicSync(path.join(distDir, zip), destDir);
+      const srcPath = path.join(distDir, zip);
+      if (expectedDigests) {
+        const digest = crypto.createHash("sha256").update(await fs.promises.readFile(srcPath)).digest("hex");
+        if (!expectedDigests.has(digest)) {
+          mismatched.push(zip);
+          logger.warn(`📦 Deploy-artifacts sync: digest mismatch for ${zip} (not a committed receipt) — skipped, will re-mirror on next successful commit`);
+          continue;
+        }
+      }
+      const res = await atomicSync(srcPath, destDir);
       if (res.status === "synced") synced.push(zip);
       else skipped.push(zip);
     }
-    logger.log(`📦 Deploy-artifacts sync: ${synced.length} synced, ${skipped.length} up-to-date → ${destDir}`);
+    logger.log(`📦 Deploy-artifacts sync: ${synced.length} synced, ${skipped.length} up-to-date, ${mismatched.length} mismatched → ${destDir}`);
   } else {
     logger.log("📦 Deploy-artifacts sync: skipped (no deploy-artifacts directory found)");
   }
@@ -1040,7 +1057,7 @@ export async function syncDistToDeployArtifacts(distDir, options = {}) {
       }
     }
   }
-  return { synced, skipped, destDir };
+  return { synced, skipped, mismatched, destDir };
 }
 
 export const ALLOWED_SUITES = new Set(["fast", "contract", "artifact", "full"]);
@@ -2575,6 +2592,9 @@ export async function runPipelineOrchestration(options = {}) {
       await syncDistToDeployArtifacts(customDistDir, {
         contentRoot: customContentRoot,
         deployArtifactsDir: options.deployArtifactsDir,
+        expectedZipSha256: Object.values(stagedReceipts)
+          .map((r) => r?.zipSha256)
+          .filter((d) => typeof d === "string" && d.length > 0),
       });
 
       console.log(`\n✓ Transaction committed successfully (${currentTransactionId}). All receipts, cache, and targets durable.`);

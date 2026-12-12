@@ -567,3 +567,79 @@ test("F12: Pipeline orchestrator skipZip option validation and cache verificatio
     await fs.promises.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
   }
 });
+
+test("F12/P1-01: failed final audit preserves previously published ZIP and directory", async () => {
+  const tmpRoot = await fs.promises.mkdtemp(path.join(os.tmpdir(), "f12-audit-before-publish-"));
+  try {
+    const slug = "audit-gate-plugin";
+    const srcDir = path.join(tmpRoot, "plugins", slug);
+    await fs.promises.mkdir(srcDir, { recursive: true });
+    await fs.promises.writeFile(
+      path.join(srcDir, "wpdev.json"),
+      JSON.stringify({ slug, phpMinVersion: "7.4" }),
+      "utf8"
+    );
+    await fs.promises.writeFile(
+      path.join(srcDir, `${slug}.php`),
+      `<?php\n/**\n * Plugin Name: Audit Gate\n */\nif (!defined('ABSPATH')) exit;\n`,
+      "utf8"
+    );
+
+    const good = await prepareRelease({
+      root: srcDir,
+      skipTests: true,
+      skipZip: false,
+      inlineFramework: false,
+      useCanonicalAssembler: true,
+    });
+    assert.ok(good.zipPath && fs.existsSync(good.zipPath), "good build must publish a ZIP");
+    assert.equal(
+      good.manifest?.verification?.auditedZipSha256,
+      good.manifest?.outputProfileSZipSha256,
+      "published digest must equal the audited digest"
+    );
+    const zipBefore = await fs.promises.readFile(good.zipPath);
+    const markerPath = path.join(good.distRoot, "marker.txt");
+    await fs.promises.writeFile(markerPath, "previous-release-marker", "utf8");
+
+    // Poison the next candidate: configured Strauss package without scoping
+    // output must fail the release audit's scoping check.
+    await fs.promises.mkdir(path.join(srcDir, "vendor/nyholm/psr7/src"), { recursive: true });
+    await fs.promises.writeFile(
+      path.join(srcDir, "vendor/nyholm/psr7/src/Factory.php"),
+      "<?php class Factory {}",
+      "utf8"
+    );
+    await fs.promises.writeFile(
+      path.join(srcDir, "composer.json"),
+      JSON.stringify({
+        name: "test/audit-gate-plugin",
+        require: { php: ">=7.4", "nyholm/psr7": "^1.0" },
+        extra: { strauss: { target_directory: "vendor-prefixed", packages: ["nyholm/psr7"] } },
+      }),
+      "utf8"
+    );
+
+    await assert.rejects(
+      prepareRelease({
+        root: srcDir,
+        skipTests: true,
+        skipZip: false,
+        inlineFramework: false,
+        useCanonicalAssembler: true,
+      }),
+      /scoping|audit/i,
+      "candidate with unscoped configured package must be refused at audit"
+    );
+
+    const zipAfter = await fs.promises.readFile(good.zipPath);
+    assert.ok(zipBefore.equals(zipAfter), "failed audit must leave the previous published ZIP byte-identical");
+    assert.equal(
+      await fs.promises.readFile(markerPath, "utf8"),
+      "previous-release-marker",
+      "failed audit must leave the previous published directory untouched"
+    );
+  } finally {
+    await fs.promises.rm(tmpRoot, { recursive: true, force: true }).catch(() => {});
+  }
+});
