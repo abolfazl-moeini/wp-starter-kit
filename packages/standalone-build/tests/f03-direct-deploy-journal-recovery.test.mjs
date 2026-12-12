@@ -323,3 +323,177 @@ test("F03/P1-02 G2: interrupted recovery succeeds when the pool proves the prede
     await rm(tmpRoot, { recursive: true, force: true }).catch(() => {});
   }
 });
+
+async function createCandidateWithManifest({ tmpRoot, pluginName, version = "v2", buildId }) {
+  const staging = path.join(tmpRoot, `stage-${pluginName}-${version}-identity`, pluginName);
+  await mkdir(staging, { recursive: true });
+  await writeFile(path.join(staging, `${pluginName}.php`), `<?php // ${version}\necho '${version}';`);
+  await mkdir(path.join(staging, "src/FrameworkClosure"), { recursive: true });
+  await writeFile(path.join(staging, "src/FrameworkClosure/functions-closure.php"), "<?php // framework closure\n");
+  await writeFile(
+    path.join(staging, "build-identity.php"),
+    `<?php return ['build_id' => '${buildId}', 'consumer' => '${pluginName}'];\n`
+  );
+  const manifest = await generateArtifactManifest({
+    rootDir: staging,
+    consumer: pluginName,
+    profile: "Profile S",
+    buildId,
+  });
+  await writeFile(path.join(staging, "artifact-manifest.json"), JSON.stringify(manifest, null, 2));
+  const zipPath = path.join(tmpRoot, `${pluginName}-${version}-identity-profile-s.zip`);
+  await createCanonicalZip({ sourceRoot: staging, outputZip: zipPath, rootName: pluginName });
+  return { zipPath, manifest };
+}
+
+async function writeV1Target({ targetDir, pluginName, buildId }) {
+  await mkdir(path.join(targetDir, "src/FrameworkClosure"), { recursive: true });
+  await writeFile(path.join(targetDir, `${pluginName}.php`), "<?php echo 'v1';");
+  await writeFile(path.join(targetDir, "src/FrameworkClosure/functions-closure.php"), "<?php // framework closure\n");
+  await writeFile(
+    path.join(targetDir, "build-identity.php"),
+    `<?php return ['build_id' => '${buildId}', 'consumer' => '${pluginName}'];\n`
+  );
+  const manifest = await generateArtifactManifest({
+    rootDir: targetDir,
+    consumer: pluginName,
+    profile: "Profile S",
+    buildId,
+  });
+  await writeFile(path.join(targetDir, "artifact-manifest.json"), JSON.stringify(manifest, null, 2));
+  return manifest;
+}
+
+test("F03/P1-02: backup retained until durable commit, then purged; receipt records filesystem-only runtime evidence", async () => {
+  const tmpRoot = await mkdtemp(path.join(os.tmpdir(), "f03-retention-"));
+  try {
+    const pluginsDir = path.join(tmpRoot, "plugins");
+    const distDir = path.join(tmpRoot, "dist");
+    const pluginName = "sample-standalone-plugin";
+    const targetDir = path.join(pluginsDir, pluginName);
+    await writeV1Target({ targetDir, pluginName, buildId: "build-sample-v1" });
+    const { zipPath, manifest: m2 } = await createCandidateWithManifest({
+      tmpRoot,
+      pluginName,
+      version: "v2",
+      buildId: "build-sample-v2",
+    });
+
+    const result = await runDirectDeployTransaction({
+      zipPath,
+      pluginSlug: pluginName,
+      options: { contentRoot: tmpRoot, pluginsDir, distDir },
+    });
+
+    assert.equal(result.success, true);
+    assert.equal(result.backupDir, null, "default retention must purge backup after commit and report null");
+    assert.equal(result.runtimeVerification?.status, "filesystem-only");
+    assert.equal(result.buildId, "build-sample-v2");
+
+    const entries = await fs.promises.readdir(pluginsDir);
+    assert.deepEqual(entries.sort(), [pluginName], "no backup/staging residue may remain after commit purge");
+
+    const receipt = JSON.parse(await readFile(path.join(distDir, ".deploy-receipts", `${pluginName}.receipt.json`), "utf8"));
+    assert.equal(receipt.buildId, "build-sample-v2");
+    assert.equal(receipt.zipSha256.length, 64);
+    assert.equal(receipt.runtimeVerification?.status, "filesystem-only");
+    assert.equal(receipt.manifestDigest, m2.manifestDigest);
+  } finally {
+    await rm(tmpRoot, { recursive: true, force: true }).catch(() => {});
+  }
+});
+
+test("F03/P1-02: failure after swap before receipt restores predecessor immediately and marks journal rolled_back", async () => {
+  const tmpRoot = await mkdtemp(path.join(os.tmpdir(), "f03-receipt-window-"));
+  try {
+    const pluginsDir = path.join(tmpRoot, "plugins");
+    const distDir = path.join(tmpRoot, "dist");
+    const pluginName = "sample-standalone-plugin";
+    const targetDir = path.join(pluginsDir, pluginName);
+    await writeV1Target({ targetDir, pluginName, buildId: "build-sample-v1" });
+    const { zipPath } = await createCandidateWithManifest({
+      tmpRoot,
+      pluginName,
+      version: "v2",
+      buildId: "build-sample-v2",
+    });
+
+    const err = await runDirectDeployTransaction({
+      zipPath,
+      pluginSlug: pluginName,
+      options: {
+        contentRoot: tmpRoot,
+        pluginsDir,
+        distDir,
+        injectFailure: "after_swap_before_receipt",
+      },
+    }).catch((e) => e);
+
+    assert.match(String(err?.message), /Injected failure after swap, before receipt publish/);
+    const content = await readFile(path.join(targetDir, `${pluginName}.php`), "utf8");
+    assert.ok(content.includes("v1"), "predecessor must be restored in the same run, not left for next-run recovery");
+    assert.equal(err.runtimeRecovery?.status, "restored");
+
+    const journal = JSON.parse(await readFile(path.join(distDir, ".deploy-journal.json"), "utf8"));
+    assert.equal(journal.phase, "rolled_back");
+
+    const entries = await fs.promises.readdir(pluginsDir);
+    assert.deepEqual(entries.sort(), [pluginName], "backup must be consumed by the restore, not left behind");
+
+    // Next run must recover cleanly (rolled_back journal) and deploy v2.
+    const rerun = await runDirectDeployTransaction({
+      zipPath,
+      pluginSlug: pluginName,
+      options: { contentRoot: tmpRoot, pluginsDir, distDir },
+    });
+    assert.equal(rerun.success, true);
+    const after = await readFile(path.join(targetDir, `${pluginName}.php`), "utf8");
+    assert.ok(after.includes("v2"), "rerun must deploy the candidate");
+  } finally {
+    await rm(tmpRoot, { recursive: true, force: true }).catch(() => {});
+  }
+});
+
+test("F03/P1-02: receipt-window failure with stale predecessor proof records recovery-needed", async () => {
+  const tmpRoot = await mkdtemp(path.join(os.tmpdir(), "f03-receipt-window-web-"));
+  try {
+    const pluginsDir = path.join(tmpRoot, "plugins");
+    const distDir = path.join(tmpRoot, "dist");
+    const pluginName = "sample-standalone-plugin";
+    const targetDir = path.join(pluginsDir, pluginName);
+    await writeV1Target({ targetDir, pluginName, buildId: "build-sample-v1" });
+    const { zipPath } = await createCandidateWithManifest({
+      tmpRoot,
+      pluginName,
+      version: "v2",
+      buildId: "build-sample-v2",
+    });
+
+    let probeCalls = 0;
+    const err = await runDirectDeployTransaction({
+      zipPath,
+      pluginSlug: pluginName,
+      options: {
+        contentRoot: tmpRoot,
+        pluginsDir,
+        distDir,
+        injectFailure: "after_swap_before_receipt",
+        // Candidate probe passes (call 1 = v2); recovery probe keeps
+        // reporting v2 while the restored predecessor is v1 -> mismatch.
+        runtimeProbe: async () => {
+          probeCalls++;
+          return { buildId: "build-sample-v2", ready: true };
+        },
+      },
+    }).catch((e) => e);
+
+    assert.match(String(err?.message), /Injected failure after swap/);
+    assert.ok(probeCalls >= 2, `candidate + recovery probes expected, got ${probeCalls}`);
+    const content = await readFile(path.join(targetDir, `${pluginName}.php`), "utf8");
+    assert.ok(content.includes("v1"), "disk predecessor must be restored");
+    assert.equal(err.runtimeRecovery?.status, "recovery-needed");
+    assert.equal(err.runtimeRecovery?.previousBuildId, "build-sample-v1");
+  } finally {
+    await rm(tmpRoot, { recursive: true, force: true }).catch(() => {});
+  }
+});

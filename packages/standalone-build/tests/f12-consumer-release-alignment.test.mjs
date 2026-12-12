@@ -677,3 +677,75 @@ test("P2-03: digest-keyed release retention and durable mirror-mismatch record",
     await fs.promises.rm(tmpRoot, { recursive: true, force: true }).catch(() => {});
   }
 });
+
+test("F12/P1-02: assembler embeds deterministic build identity executed from artifact PHP", async () => {
+  const tmpRoot = await fs.promises.mkdtemp(path.join(os.tmpdir(), "f12-build-identity-"));
+  try {
+    const slug = "identity-embed-plugin";
+    const srcDir = path.join(tmpRoot, "plugins", slug);
+    await fs.promises.mkdir(srcDir, { recursive: true });
+    await fs.promises.writeFile(
+      path.join(srcDir, "wpdev.json"),
+      JSON.stringify({ slug, phpMinVersion: "7.4" }),
+      "utf8"
+    );
+    await fs.promises.writeFile(
+      path.join(srcDir, `${slug}.php`),
+      `<?php\n/**\n * Plugin Name: Identity Embed\n */\nif (!defined('ABSPATH')) exit;\n`,
+      "utf8"
+    );
+
+    const first = await prepareRelease({
+      root: srcDir,
+      skipTests: true,
+      skipZip: false,
+      inlineFramework: false,
+      useCanonicalAssembler: true,
+    });
+    assert.ok(first.zipPath && fs.existsSync(first.zipPath), "build must publish a ZIP");
+    const buildId = first.manifest?.buildId;
+    assert.match(String(buildId), new RegExp(`^build-${slug}-[a-f0-9]{16}$`), `unexpected buildId shape: ${buildId}`);
+    assert.equal(first.manifest?.verification?.runtimeIdentity?.buildId, buildId);
+    assert.equal(first.manifest?.verification?.runtimeIdentity?.file, "build-identity.php");
+
+    // Identity file ships in directory + ZIP and agrees with the manifest.
+    const identityPath = path.join(first.distRoot, "build-identity.php");
+    assert.ok(fs.existsSync(identityPath), "build-identity.php must ship in the artifact directory");
+    const zipEntries = readZipEntries(await fs.promises.readFile(first.zipPath));
+    assert.ok(
+      zipEntries.some((e) => e.name === `${slug}/build-identity.php`),
+      "build-identity.php must be inside the ZIP"
+    );
+    assert.ok(
+      first.manifest.manifest.files.some((f) => f.path === "build-identity.php"),
+      "identity file must be covered by the artifact manifest"
+    );
+    assert.equal(first.manifest.manifest.buildId, buildId, "embedded manifest buildId must equal the executed identity");
+
+    // Executing the artifact PHP returns the same identity (not a disk read).
+    const exec = spawnSync(
+      "php",
+      ["-r", "$v = require $argv[1]; echo json_encode($v);", identityPath],
+      { encoding: "utf8" }
+    );
+    assert.equal(exec.status, 0, `php include must succeed: ${exec.stderr}`);
+    const executed = JSON.parse(exec.stdout);
+    assert.equal(executed.build_id, buildId, "executed identity must equal manifest buildId");
+    assert.equal(executed.consumer, slug);
+
+    // Deterministic: identical inputs reproduce identical identity + ZIP.
+    const firstZipBytes = await fs.promises.readFile(first.zipPath);
+    const second = await prepareRelease({
+      root: srcDir,
+      skipTests: true,
+      skipZip: false,
+      inlineFramework: false,
+      useCanonicalAssembler: true,
+    });
+    assert.equal(second.manifest?.buildId, buildId, "rebuild with identical inputs must keep the same buildId");
+    const secondZipBytes = await fs.promises.readFile(second.zipPath);
+    assert.ok(firstZipBytes.equals(secondZipBytes), "rebuild with identical inputs must produce byte-identical ZIP");
+  } finally {
+    await fs.promises.rm(tmpRoot, { recursive: true, force: true }).catch(() => {});
+  }
+});
