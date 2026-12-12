@@ -102,6 +102,22 @@ const STATIC_CANONICAL_TEST_REGISTRY = {
     "releaseSameRun": false,
     "tier": "contract"
   },
+  "build-plan-contract.test.mjs": {
+    "tools": [
+      "tools/build-plan.mjs",
+      "tools/canonical-artifact-manifest.mjs"
+    ],
+    "artifacts": [],
+    "requiredBy": [],
+    "criticality": "normal",
+    "allowedModes": [
+      "affected",
+      "full",
+      "release"
+    ],
+    "releaseSameRun": false,
+    "tier": "contract"
+  },
   "build-dag-runner.test.mjs": {
     "tools": [
       "tools/build-dag-runner.mjs"
@@ -135,6 +151,21 @@ const STATIC_CANONICAL_TEST_REGISTRY = {
     ],
     "releaseSameRun": true,
     "tier": "unit"
+  },
+  "closure-coinstall-boot.test.mjs": {
+    "tools": [
+      "tools/inline-wpdev-closure.mjs"
+    ],
+    "artifacts": [],
+    "requiredBy": [],
+    "criticality": "normal",
+    "allowedModes": [
+      "affected",
+      "full",
+      "release"
+    ],
+    "releaseSameRun": false,
+    "tier": "contract"
   },
   "closure-classmap.test.mjs": {
     "tools": [
@@ -250,7 +281,8 @@ const STATIC_CANONICAL_TEST_REGISTRY = {
     "tools": [
       "tools/build-all-standalone-plugins.mjs",
       "tools/build-cache-engine.mjs",
-      "tools/deploy-standalone-plugin.mjs"
+      "tools/deploy-standalone-plugin.mjs",
+      "tools/runtime-verification.mjs"
     ],
     "artifacts": [],
     "requiredBy": [],
@@ -365,7 +397,8 @@ const STATIC_CANONICAL_TEST_REGISTRY = {
   "f13-in-flight-drain-and-health.test.mjs": {
     "tools": [
       "tools/build-all-standalone-plugins.mjs",
-      "tools/deploy-standalone-plugin.mjs"
+      "tools/deploy-standalone-plugin.mjs",
+      "tools/runtime-verification.mjs"
     ],
     "artifacts": [],
     "requiredBy": [],
@@ -753,6 +786,22 @@ const STATIC_CANONICAL_TEST_REGISTRY = {
     "releaseSameRun": false,
     "tier": "contract"
   },
+  "runtime-verification.test.mjs": {
+    "tools": [
+      "tools/runtime-verification.mjs",
+      "tools/canonical-artifact-manifest.mjs"
+    ],
+    "artifacts": [],
+    "requiredBy": [],
+    "criticality": "normal",
+    "allowedModes": [
+      "affected",
+      "full",
+      "release"
+    ],
+    "releaseSameRun": false,
+    "tier": "contract"
+  },
   "safe-ast-obfuscator.test.mjs": {
     "tools": [
       "tools/safe-ast-obfuscator.php"
@@ -816,6 +865,25 @@ const STATIC_CANONICAL_TEST_REGISTRY = {
     ],
     "releaseSameRun": false,
     "tier": "unit"
+  },
+  "target-php-cache-binding.test.mjs": {
+    "tools": [
+      "tools/build-cache-engine.mjs",
+      "tools/build-all-standalone-plugins.mjs",
+      "tools/build-plan.mjs",
+      "tools/canonical-artifact-manifest.mjs",
+      "tools/profile-s-fail-closed.mjs"
+    ],
+    "artifacts": [],
+    "requiredBy": [],
+    "criticality": "normal",
+    "allowedModes": [
+      "affected",
+      "full",
+      "release"
+    ],
+    "releaseSameRun": false,
+    "tier": "contract"
   },
   "target-cache-integrity.test.mjs": {
     "tools": [
@@ -1518,6 +1586,7 @@ function buildDependencyGraph() {
     _tools: Object.keys(CANONICAL_TEST_REGISTRY),
     _wpdev: [
       "closure-classmap.test.mjs",
+      "closure-coinstall-boot.test.mjs",
       "framework-closure-inventory.test.mjs",
       "framework-template-inventory.test.mjs",
       "inliner-collision-and-manifest.test.mjs",

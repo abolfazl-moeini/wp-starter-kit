@@ -19,6 +19,8 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 
 import { pLimit } from "./build-dag-runner.mjs";
+import { readEmbeddedBuildIdFromDir, verifyDeployedRuntime } from "./runtime-verification.mjs";
+import { buildTargetPhpEvidence } from "./profile-s-fail-closed.mjs";
 import { resolveConsumerSource } from "./target-registry.mjs";
 import { readEmbeddedManifestFromZip, readZipEntries, verifyArtifactManifest } from "./canonical-artifact-manifest.mjs";
 import {
@@ -127,6 +129,15 @@ export const ALLOWED_TARGET_PHASES = new Set([
   "candidate_swapped",
   "target_verification_intent",
   "target_verified",
+  // Rollback terminal phases (P1-02): atomic internal rollback and the
+  // direct-transaction catch publish these per-target outcomes. They were
+  // missing here, so every rollback journal update failed schema
+  // validation and the disk-restore path aborted silently.
+  "rolling_back",
+  "rolled_back",
+  "restored",
+  "cleaned_up",
+  "rollback_failed",
 ]);
 
 export const MAX_JOURNAL_SIZE_BYTES = 65536;
@@ -344,7 +355,7 @@ export function validateDeployJournalSchema(data, options = {}) {
     if (!isPlainObject(data.error)) {
       return { valid: false, reason: "Deploy journal error field must be null or a plain object" };
     }
-    const ALLOWED_ERROR_KEYS = new Set(["message", "stack", "failedPhase", "timestamp"]);
+    const ALLOWED_ERROR_KEYS = new Set(["message", "stack", "failedPhase", "timestamp", "phase", "runtimeRecovery"]);
     for (const ek of Object.keys(data.error)) {
       if (!ALLOWED_ERROR_KEYS.has(ek)) {
         return { valid: false, reason: `Error record contains disallowed key '${ek}'` };
@@ -352,6 +363,9 @@ export function validateDeployJournalSchema(data, options = {}) {
     }
     if (typeof data.error.message !== "string") {
       return { valid: false, reason: "Error record missing string message" };
+    }
+    if (data.error.runtimeRecovery !== undefined && typeof data.error.runtimeRecovery !== "string") {
+      return { valid: false, reason: "Error record runtimeRecovery must be a string status when present" };
     }
   }
 
@@ -434,14 +448,19 @@ export function validateJournalTransition(previous, next, options = {}) {
 
     const ALLOWED_TARGET_TRANSITIONS = {
       prepared: prevT.preExisting
-        ? ["prepared", "backup_rename_intent", "rolling_back"]
-        : ["prepared", "candidate_swap_intent", "rolling_back"],
-      backup_rename_intent: ["backup_rename_intent", "backup_renamed", "rolling_back"],
-      backup_renamed: ["backup_renamed", "candidate_swap_intent", "rolling_back"],
-      candidate_swap_intent: ["candidate_swap_intent", "candidate_swapped", "rolling_back"],
-      candidate_swapped: ["candidate_swapped", "target_verification_intent", "rolling_back"],
-      target_verification_intent: ["target_verification_intent", "target_verified", "rolling_back"],
-      target_verified: ["target_verified", "rolling_back"],
+        ? ["prepared", "backup_rename_intent", "rolling_back", "rolled_back", "restored", "cleaned_up", "rollback_failed"]
+        : ["prepared", "candidate_swap_intent", "rolling_back", "rolled_back", "restored", "cleaned_up", "rollback_failed"],
+      backup_rename_intent: ["backup_rename_intent", "backup_renamed", "rolling_back", "rolled_back", "restored", "cleaned_up", "rollback_failed"],
+      backup_renamed: ["backup_renamed", "candidate_swap_intent", "rolling_back", "rolled_back", "restored", "cleaned_up", "rollback_failed"],
+      candidate_swap_intent: ["candidate_swap_intent", "candidate_swapped", "rolling_back", "rolled_back", "restored", "cleaned_up", "rollback_failed"],
+      candidate_swapped: ["candidate_swapped", "target_verification_intent", "rolling_back", "rolled_back", "restored", "cleaned_up", "rollback_failed"],
+      target_verification_intent: ["target_verification_intent", "target_verified", "rolling_back", "rolled_back", "restored", "cleaned_up", "rollback_failed"],
+      target_verified: ["target_verified", "rolling_back", "rolled_back", "restored", "cleaned_up", "rollback_failed"],
+      rolling_back: ["rolling_back", "rolled_back", "restored", "cleaned_up", "rollback_failed"],
+      rolled_back: ["rolled_back"],
+      restored: ["restored"],
+      cleaned_up: ["cleaned_up"],
+      rollback_failed: ["rollback_failed"],
     };
     const allowed = ALLOWED_TARGET_TRANSITIONS[prevT.phase] || [];
     if (!allowed.includes(nextT.phase) && next.phase !== "rolling_back" && next.phase !== "rolled_back" && next.phase !== "rollback_failed") {
@@ -850,7 +869,36 @@ export async function recoverInterruptedDeployment({
   allowExternalConsumers = false,
   registry = null,
   allowedConsumers = null,
+  // Optional serving-runtime proof (P1-02 G2): when a probe adapter is
+  // configured, recovery is not complete at disk-restore — the pool must
+  // prove it executes the restored/committed identity. Absent adapter
+  // keeps the legacy disk-only signature for programmatic callers.
+  runtimeProbe = null,
+  runtimeRefresh = null,
+  runtimeScope = "local",
+  runtimeProbeTimeoutMs = 15000,
 }) {
+  const probeRecoveredRuntime = async (targetsToProbe, contextLabel) => {
+    if (typeof runtimeProbe !== "function") return;
+    for (const target of targetsToProbe) {
+      const expectedBuildId = readEmbeddedBuildIdFromDir(target.targetDir);
+      if (!expectedBuildId) {
+        throw new Error(
+          `Runtime recovery proof unavailable for '${target.consumer}' (${contextLabel}): restored tree carries no build identity (legacy artifact); serving-runtime proof is impossible without rebuild`,
+        );
+      }
+      await verifyDeployedRuntime({
+        expectedBuildId,
+        consumer: target.consumer,
+        refresh: typeof runtimeRefresh === "function" ? runtimeRefresh : null,
+        probe: runtimeProbe,
+        scope: runtimeScope,
+        mode: "web",
+        timeoutMs: runtimeProbeTimeoutMs,
+      });
+      logger.log?.(`🔎 Runtime recovery proof verified for '${target.consumer}' (${contextLabel}, buildId=${expectedBuildId})`);
+    }
+  };
   if (!fs.existsSync(journalFile)) {
     return { recovered: false, clean: true, reason: "No active deploy journal found" };
   }
@@ -900,6 +948,10 @@ export async function recoverInterruptedDeployment({
       }
     }
 
+    // Serving-runtime proof precedes forward cleanup: a committed journal
+    // whose pool still executes stale bytecode must not purge its backups.
+    await probeRecoveredRuntime(derived.targets, "committed");
+
     // Now purge temporary backup/staging directories
     for (const target of derived.targets) {
       if (fs.existsSync(target.backupDir)) {
@@ -947,6 +999,19 @@ export async function recoverInterruptedDeployment({
   }
 
   if (journal.phase === "cleanup_complete" || journal.phase === "rolled_back") {
+    // If the previous process died after disk restore but before runtime
+    // proof, complete the proof now instead of trusting disk state alone.
+    if (journal.phase === "rolled_back" && journal.error?.runtimeRecovery !== "recovered-verified") {
+      await probeRecoveredRuntime(
+        derived.targets.filter((t) => t.preExisting && fs.existsSync(t.targetDir)),
+        "rolled_back",
+      );
+    } else if (journal.phase === "cleanup_complete") {
+      await probeRecoveredRuntime(
+        derived.targets.filter((t) => fs.existsSync(t.targetDir)),
+        "cleanup_complete",
+      );
+    }
     // Verify zero residues
     if (fs.existsSync(derived.txStagingDir)) await rm(derived.txStagingDir, { recursive: true, force: true });
     if (fs.existsSync(derived.txBackupDir)) await rm(derived.txBackupDir, { recursive: true, force: true });
@@ -1007,7 +1072,10 @@ export async function recoverInterruptedDeployment({
       }
 
       if (target.preExisting) {
-        if (target.phase !== "prepared") {
+        // Atomic internal rollback may already have restored this target
+        // and published its outcome (backup consumed by design).
+        const alreadyRestored = ["rolled_back", "restored", "cleaned_up"].includes(target.phase);
+        if (!alreadyRestored && target.phase !== "prepared") {
           if (!fs.existsSync(target.backupDir)) {
             throw new Error(`Rollback failed: Pre-existing backup directory missing for '${target.consumer}' at ${target.backupDir}`);
           }
@@ -1134,6 +1202,13 @@ export async function recoverInterruptedDeployment({
 
     await fsyncDir(pluginsDir);
     await fsyncDir(distDir);
+
+    // Disk is restored; recovery is only complete once the serving pool
+    // proves it executes the restored predecessor again.
+    await probeRecoveredRuntime(
+      derived.targets.filter((t) => t.preExisting && fs.existsSync(t.targetDir)),
+      "uncommitted-rollback",
+    );
 
     journal.phase = "rolled_back";
     journal.revision += 1;
@@ -1831,6 +1906,10 @@ export function createTargetCacheRecord({
   toolchainFingerprint,
   compositeFingerprint,
   planFingerprint = null,
+  profile = null,
+  resolvedProfile = null,
+  targetPhp = null,
+  targetEvidence = null,
   zipSha256,
   manifestDigest,
   gates = {},
@@ -1888,6 +1967,10 @@ export function createTargetCacheRecord({
     toolchainFingerprint: toolchainFingerprint || "",
     compositeFingerprint: compositeFingerprint || "",
     planFingerprint: planFingerprint || null,
+    profile: profile || null,
+    resolvedProfile: resolvedProfile || null,
+    targetPhp: targetPhp || null,
+    targetEvidence: targetEvidence || null,
     zipSha256: zipSha256 || "",
     manifestDigest: manifestDigest || "",
     skipZip: Boolean(skipZip),
@@ -1920,6 +2003,10 @@ export function createDeployReceiptRecord({
   compositeFingerprint,
   validationState = "deployed",
   deployedAt = new Date().toISOString(),
+  runtimeVerification = null,
+  buildId = null,
+  planFingerprint = null,
+  predecessorZipSha256 = null,
 }) {
   if (!consumer || !zipSha256 || !manifestDigest) {
     throw new Error("createDeployReceiptRecord: missing required fields");
@@ -1941,6 +2028,26 @@ export function createDeployReceiptRecord({
     compositeFingerprint: compositeFingerprint || "",
     validationState,
     deployedAt,
+    buildId: buildId || null,
+    planFingerprint: planFingerprint || null,
+    // Digest of the artifact this deployment replaced (P2-03): rollback
+    // drills verify the predecessor by digest, never by mutable filename.
+    predecessorZipSha256: predecessorZipSha256 || null,
+    // Serving-runtime evidence, kept separate from disk-byte verification:
+    // "verified" (executing code emitted the approved build identity),
+    // "filesystem-only" (explicit local/fixture mode), or null (legacy).
+    runtimeVerification: runtimeVerification
+      ? {
+          status: runtimeVerification.status || "filesystem-only",
+          scope: runtimeVerification.scope || "local",
+          buildId: runtimeVerification.buildId || null,
+          expectedBuildId: runtimeVerification.expectedBuildId || null,
+          manifestDigest: runtimeVerification.manifestDigest || null,
+          refreshStatus: runtimeVerification.refreshStatus || "not-configured",
+          probeStatus: runtimeVerification.probeStatus || "not-configured",
+          verifiedAt: runtimeVerification.verifiedAt || null,
+        }
+      : null,
   };
 }
 
@@ -2019,6 +2126,30 @@ export function validateDeployReceiptRecord({
   if (!new Set(["deployed", "runtime-verified"]).has(receipt.validationState)) {
     return { valid: false, reason: `Deploy receipt has invalid validationState '${receipt.validationState}'` };
   }
+  // Release-evidence fields (P2-03): validated when present so tampered
+  // evidence cannot pass staged-receipt validation silently. Absent
+  // fields stay legacy-valid (recorded as unverified, never as proof).
+  if (receipt.planFingerprint !== undefined && receipt.planFingerprint !== null && !/^[a-f0-9]{64}$/.test(String(receipt.planFingerprint))) {
+    return { valid: false, reason: "Deploy receipt planFingerprint is not a SHA-256 digest" };
+  }
+  if (receipt.predecessorZipSha256 !== undefined && receipt.predecessorZipSha256 !== null && !/^[a-f0-9]{64}$/.test(String(receipt.predecessorZipSha256))) {
+    return { valid: false, reason: "Deploy receipt predecessorZipSha256 is not a SHA-256 digest" };
+  }
+  if (receipt.buildId !== undefined && receipt.buildId !== null && (typeof receipt.buildId !== "string" || receipt.buildId.length === 0)) {
+    return { valid: false, reason: "Deploy receipt buildId must be a non-empty string when present" };
+  }
+  if (receipt.runtimeVerification !== undefined && receipt.runtimeVerification !== null) {
+    const rv = receipt.runtimeVerification;
+    if (!rv || typeof rv !== "object" || Array.isArray(rv)) {
+      return { valid: false, reason: "Deploy receipt runtimeVerification must be an object when present" };
+    }
+    if (!new Set(["verified", "filesystem-only", "failed"]).has(rv.status)) {
+      return { valid: false, reason: `Deploy receipt runtimeVerification has invalid status '${rv.status}'` };
+    }
+    if (rv.status === "verified" && !rv.buildId) {
+      return { valid: false, reason: "Deploy receipt runtimeVerification claims verified without a buildId" };
+    }
+  }
   return { valid: true, receipt };
 }
 
@@ -2031,7 +2162,49 @@ export async function validateCachedTargetArtifact({
   expectedPlanFingerprint = null,
   distDir = null,
   skipZip = false,
+  // P1-05: exact-target obligation for this invocation. When enforcement
+  // is on (or an exact-target mode is expected), legacy records/artifacts
+  // without plan-fingerprint or target-evidence bindings cannot be
+  // promoted as exact-target proof — they miss and rebuild (where the
+  // assembler resolver then fails fast with the real reason if the
+  // configured interpreter still does not match).
+  expectedTargetPhp = null,
+  expectedTargetEvidence = null,
 }) {
+  const requireExactTarget =
+    expectedTargetEvidence?.enforceTargetPhp === true ||
+    expectedTargetEvidence?.verificationMode === "exact-target";
+  const checkTargetEvidence = (toolchainHolder, where) => {
+    if (!requireExactTarget && !expectedTargetPhp) return null;
+    const te = toolchainHolder?.targetEvidence;
+    if (!te || typeof te !== "object") {
+      return requireExactTarget
+        ? `${where} carries no exact-target evidence (legacy/unverified artifact cannot satisfy exact-target enforcement)`
+        : null;
+    }
+    if (expectedTargetPhp && te.targetPhp !== expectedTargetPhp) {
+      return `${where} targetPhp mismatch: expected ${expectedTargetPhp}, artifact has ${te.targetPhp}`;
+    }
+    if (requireExactTarget && te.verificationMode !== "exact-target") {
+      return `${where} verificationMode is '${te.verificationMode}', expected 'exact-target'`;
+    }
+    if (
+      expectedTargetEvidence?.resolvedVersion &&
+      te.resolvedVersion &&
+      te.resolvedVersion !== expectedTargetEvidence.resolvedVersion
+    ) {
+      return `${where} resolvedVersion mismatch: expected ${expectedTargetEvidence.resolvedVersion}, artifact has ${te.resolvedVersion}`;
+    }
+    if (
+      requireExactTarget &&
+      expectedTargetEvidence?.binDigest &&
+      te.binDigest &&
+      te.binDigest !== expectedTargetEvidence.binDigest
+    ) {
+      return `${where} verifying interpreter identity mismatch (binDigest differs)`;
+    }
+    return null;
+  };
   if (!cacheRecord || typeof cacheRecord !== "object") {
     return { valid: false, reason: "Cache record is missing or invalid object" };
   }
@@ -2050,6 +2223,9 @@ export async function validateCachedTargetArtifact({
 
   if (expectedPlanFingerprint && cacheRecord.planFingerprint && cacheRecord.planFingerprint !== expectedPlanFingerprint) {
     return { valid: false, reason: `Plan fingerprint mismatch: expected ${expectedPlanFingerprint}, cache has ${cacheRecord.planFingerprint}` };
+  }
+  if (requireExactTarget && expectedPlanFingerprint && !cacheRecord.planFingerprint) {
+    return { valid: false, reason: "Legacy cache record without planFingerprint cannot be promoted under exact-target enforcement" };
   }
 
   if (expectedProfile) {
@@ -2093,6 +2269,16 @@ export async function validateCachedTargetArtifact({
     }
     if (!m || typeof m !== "object" || m.manifestDigest !== cacheRecord.manifestDigest) {
       return { valid: false, reason: "Directory artifact manifestDigest does not match cache record" };
+    }
+    if (requireExactTarget && expectedPlanFingerprint && !m.planFingerprint) {
+      return { valid: false, reason: "Directory artifact manifest without planFingerprint cannot be promoted under exact-target enforcement" };
+    }
+    if (expectedPlanFingerprint && m.planFingerprint && m.planFingerprint !== expectedPlanFingerprint) {
+      return { valid: false, reason: "Directory artifact manifest planFingerprint mismatch" };
+    }
+    const evidenceBlocker = checkTargetEvidence(m.toolchain, "Directory artifact manifest");
+    if (evidenceBlocker) {
+      return { valid: false, reason: evidenceBlocker };
     }
     return { valid: true, cacheRecord, manifest: m, manifestDigest: m.manifestDigest };
   }
@@ -2139,6 +2325,14 @@ export async function validateCachedTargetArtifact({
     if (embPlan && embPlan !== expectedPlanFingerprint) {
       return { valid: false, reason: `Embedded manifest plan fingerprint mismatch: requested ${expectedPlanFingerprint}, embedded manifest has ${embPlan}` };
     }
+    if (requireExactTarget && !embPlan) {
+      return { valid: false, reason: "Embedded manifest without planFingerprint cannot be promoted under exact-target enforcement" };
+    }
+  }
+
+  const embeddedEvidenceBlocker = checkTargetEvidence(embedded.manifest?.toolchain, "Embedded manifest");
+  if (embeddedEvidenceBlocker) {
+    return { valid: false, reason: embeddedEvidenceBlocker };
   }
 
   if (cacheRecord.manifestDigest && cacheRecord.manifestDigest !== embedded.manifestDigest) {
@@ -2169,15 +2363,19 @@ export async function canReuseCachedZip({ zipPath, expectedSha256 }) {
   }
 }
 
-export async function computeToolchainFingerprint(signal = null) {
+export async function computeToolchainFingerprint(signal = null, options = {}) {
   const parts = [
     `node:${process.version}`,
     `platform:${process.platform}`,
     `arch:${process.arch}`,
   ];
   const execOpts = signal ? { signal } : {};
+  // Build PHP is probed explicitly when the caller selected one (P1-05);
+  // the verification interpreter is bound separately via targetEvidence so
+  // build and verify identities never collapse into one bare `php` probe.
+  const buildPhpBin = options.phpBin || "php";
   const probes = [
-    ["php", ["-r", "echo PHP_VERSION;"], "php"],
+    [buildPhpBin, ["-r", "echo PHP_VERSION;"], "php"],
     ["zip", ["-v"], "zip"],
     ["unzip", ["-v"], "unzip"],
     ["rsync", ["--version"], "rsync"],
@@ -2200,7 +2398,7 @@ export async function computeToolchainFingerprint(signal = null) {
   const rectorBin = path.join(kitRoot, "vendor/bin/rector");
   if (fs.existsSync(rectorBin)) {
     try {
-      const { stdout } = await execFileAsync("php", [rectorBin, "--version"], execOpts);
+      const { stdout } = await execFileAsync(buildPhpBin, [rectorBin, "--version"], execOpts);
       parts.push(`rector:${String(stdout || "").trim()}`);
     } catch (err) {
       if (signal?.aborted || err.name === "AbortError") {
@@ -2208,8 +2406,27 @@ export async function computeToolchainFingerprint(signal = null) {
       }
       parts.push("rector:unreadable");
     }
+    try {
+      const rectorBytes = await readFile(rectorBin);
+      parts.push(`rector-sha256:${crypto.createHash("sha256").update(rectorBytes).digest("hex")}`);
+    } catch {
+      parts.push("rector-sha256:unreadable");
+    }
   } else {
     parts.push("rector:unavailable");
+  }
+
+  // Exact-target obligation (P1-05): flipping the target, the enforcement
+  // flag, or the resolved verifying interpreter must miss the cache.
+  const evidence = options.targetEvidence;
+  if (evidence && typeof evidence === "object") {
+    if (evidence.targetPhp) parts.push(`target-php:${evidence.targetPhp}`);
+    if (evidence.resolvedVersion) parts.push(`verify-version:${evidence.resolvedVersion}`);
+    if (evidence.verificationMode) parts.push(`verify-mode:${evidence.verificationMode}`);
+    parts.push(`enforce-target-php:${evidence.enforceTargetPhp ? "1" : "0"}`);
+    if (evidence.binDigest) parts.push(`verify-bin-sha256:${evidence.binDigest}`);
+  } else if (options.enforceTargetPhp !== undefined) {
+    parts.push(`enforce-target-php:${options.enforceTargetPhp ? "1" : "0"}`);
   }
 
   return crypto.createHash("sha256").update(parts.sort().join("\n"), "utf8").digest("hex");
@@ -2455,6 +2672,34 @@ export async function computeToolsFingerprint(scriptDir, ioLimit = fileLimit, si
   return { toolsHash, toolFiles: toolFileMap };
 }
 
+/**
+ * Resolve the framework provider directory a consumer's closure assembly
+ * would use, mirroring inline-wpdev-closure precedence from source-tree
+ * inputs (P1-05): explicit registry provider > pluginsDir/wpdev override >
+ * embedded provider inside the consumer source > contentRoot/plugins/wpdev.
+ * Used only to decide content coverage: providers inside the consumer tree
+ * are already covered by the per-plugin hash; external providers that are
+ * not the shared plugins/wpdev tree need their own digest mixed in.
+ */
+function resolveProviderDirForFingerprint({ pluginsDir, contentRoot, sourceDir, registryEntry }) {
+  const explicit =
+    (typeof registryEntry?.frameworkProvider === "string" && registryEntry.frameworkProvider) ||
+    (typeof registryEntry?.features?.frameworkProvider === "string" && registryEntry.features.frameworkProvider) ||
+    null;
+  if (explicit) return path.resolve(explicit);
+  const overrideDir = path.join(pluginsDir, "wpdev");
+  if (fs.existsSync(overrideDir)) return overrideDir;
+  const embeddedCandidates = [
+    path.join(sourceDir, "includes/framework"),
+    path.join(sourceDir, "includes/wpdev-framework"),
+    path.join(sourceDir, "includes/wpdev"),
+    path.join(sourceDir, "packages/framework"),
+  ];
+  const embedded = embeddedCandidates.find((d) => fs.existsSync(d));
+  if (embedded) return embedded;
+  return path.join(contentRoot, "plugins/wpdev");
+}
+
 export async function computeAllFingerprintsParallel({
   scriptDir,
   pluginsDir,
@@ -2468,7 +2713,24 @@ export async function computeAllFingerprintsParallel({
   activeTheme = null,
   // Phase 2: optional validated registry forwarded to resolveConsumerSource.
   registry = null,
+  // P1-05: build-php selection + exact-target evidence bind into the
+  // toolchain segment. When the caller does not supply evidence, resolve
+  // it here so every entry point (pipeline fingerprint node, test seeding,
+  // benchmarks) hashes the same obligation for the same inputs. With
+  // enforceTargetPhp set, a mismatched interpreter throws from the shared
+  // resolver before any cache acceptance decision can be made.
+  phpBin = null,
+  targetPhp = "7.4",
+  enforceTargetPhp = false,
+  targetEvidence = null,
 }) {
+  if (!targetEvidence) {
+    targetEvidence = await buildTargetPhpEvidence({
+      targetPhp,
+      phpBin: phpBin || undefined,
+      enforceTargetPhp: Boolean(enforceTargetPhp),
+    });
+  }
   const resolvedContentRoot = contentRoot || path.resolve(path.join(scriptDir, ".."));
   let resolvedThemeDir =
     themeDir ||
@@ -2493,7 +2755,34 @@ export async function computeAllFingerprintsParallel({
     treeLimit(async () => {
       if (signal?.aborted) throw new Error("Fingerprint traversal aborted");
       const resolved = await resolveConsumerSource({ contentRoot: resolvedContentRoot, consumer: pluginName, pluginsDir, registry });
-      return computeTreeContentHash(resolved.sourceDir, resolved.sourceDir, true, ioLimit, signal);
+      const sourceHash = await computeTreeContentHash(resolved.sourceDir, resolved.sourceDir, true, ioLimit, signal);
+      // P1-05 provider coverage: an external provider other than the shared
+      // plugins/wpdev tree (already a separate composite segment) is not
+      // covered by either hash, so mutating it would silently reuse stale
+      // artifacts. Embedded providers live inside sourceDir and are covered
+      // by sourceHash. Mix external provider content into this plugin hash.
+      try {
+        const providerDir = resolveProviderDirForFingerprint({
+          pluginsDir,
+          contentRoot: resolvedContentRoot,
+          sourceDir: resolved.sourceDir,
+          registryEntry: registry?.[pluginName] || null,
+        });
+        const defaultProvider = path.join(pluginsDir, "wpdev");
+        const insideSource =
+          providerDir === resolved.sourceDir || providerDir.startsWith(resolved.sourceDir + path.sep);
+        if (providerDir !== defaultProvider && !insideSource && fs.existsSync(providerDir)) {
+          const providerHash = await computeTreeContentHash(providerDir, providerDir, true, ioLimit, signal);
+          return crypto
+            .createHash("sha256")
+            .update(`${sourceHash}:${providerHash}`, "utf8")
+            .digest("hex");
+        }
+      } catch {
+        // Provider resolution for fingerprinting is best-effort coverage;
+        // the assembler's own provider preflight remains fail-closed.
+      }
+      return sourceHash;
     })
   );
 
@@ -2506,7 +2795,7 @@ export async function computeAllFingerprintsParallel({
         : crypto.createHash("sha256").update("no-theme").digest("hex")
     ),
     computeTestFileHashes(path.join(scriptDir, "tests"), ioLimit, signal),
-    computeToolchainFingerprint(signal),
+    computeToolchainFingerprint(signal, { phpBin: phpBin || undefined, targetEvidence }),
     ...pluginTasks,
   ]);
 
@@ -2523,6 +2812,7 @@ export async function computeAllFingerprintsParallel({
     plugins,
     testFiles,
     toolchain,
+    targetEvidence: targetEvidence || null,
   };
 }
 

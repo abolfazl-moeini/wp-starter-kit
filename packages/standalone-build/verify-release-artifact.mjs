@@ -192,50 +192,250 @@ const CLASS_ALIAS_RE = /class_alias\s*\(/;
 const NAMESPACE_RE = /(?:^|\n)namespace\s+[\w\\]+;/;
 
 /**
+ * Length-preserving code view: comments and string contents blanked to
+ * spaces (quote characters and newlines kept), plus the string-literal
+ * spans with decoded values. Offsets in the view align with the input, so
+ * declaration positions and guard ranges can be compared directly.
+ * Braces remaining in the view are structural.
+ */
+function blankPhpCodeView(src) {
+  const view = src.split("");
+  const stringSpans = [];
+  const blank = (from, to) => {
+    for (let j = from; j < to && j < view.length; j++) {
+      if (view[j] !== "\n") view[j] = " ";
+    }
+  };
+  let i = 0;
+  while (i < src.length) {
+    const c = src[i];
+    if (c === "'" || c === '"') {
+      const start = i;
+      const quote = c;
+      i++;
+      let value = "";
+      while (i < src.length) {
+        if (src[i] === "\\") { value += src[i + 1] ?? ""; i += 2; continue; }
+        if (src[i] === quote) break;
+        value += src[i];
+        i++;
+      }
+      const end = Math.min(i + 1, src.length);
+      stringSpans.push({ start, end, value });
+      blank(start + 1, Math.max(start + 1, end - 1));
+      i = end;
+      continue;
+    }
+    if (c === "/" && src[i + 1] === "/") {
+      let j = i;
+      while (j < src.length && src[j] !== "\n") j++;
+      blank(i, j);
+      i = j;
+      continue;
+    }
+    if (c === "#") {
+      let j = i;
+      while (j < src.length && src[j] !== "\n") j++;
+      blank(i, j);
+      i = j;
+      continue;
+    }
+    if (c === "/" && src[i + 1] === "*") {
+      const close = src.indexOf("*/", i + 2);
+      const stop = close === -1 ? src.length : close + 2;
+      blank(i, stop);
+      i = stop;
+      continue;
+    }
+    i++;
+  }
+  return { view: view.join(""), stringSpans };
+}
+
+const EXISTS_KIND_BY_FN = {
+  class_exists: "class",
+  interface_exists: "interface",
+  trait_exists: "trait",
+  enum_exists: "enum",
+  function_exists: "function",
+};
+
+/**
+ * Find alternative-syntax guard ranges: `if (!class_exists('X')): ... endif;`
+ * (and the `=== false` / reversed-operand spellings). Braced guards need no
+ * ranges: declarations inside them sit at brace depth >= 1 and are already
+ * excluded by the depth scan. Returns [{start, end, kind, symbol}].
+ */
+function findAltSyntaxGuardRanges(view, stringSpans) {
+  const ranges = [];
+  const spanByStart = new Map(stringSpans.map((s) => [s.start, s.value]));
+  const patterns = [
+    { re: /\bif\s*\(\s*(!\s*)?(class_exists|interface_exists|trait_exists|enum_exists|function_exists)\s*\(\s*(['"])/g, reversed: false },
+    { re: /\bif\s*\(\s*(?:false|0)\s*===\s*(class_exists|interface_exists|trait_exists|enum_exists|function_exists)\s*\(\s*(['"])/g, reversed: true },
+  ];
+  for (const { re, reversed } of patterns) {
+    let m;
+    while ((m = re.exec(view)) !== null) {
+      const kindFn = reversed ? m[1] : m[2];
+      const negated = reversed ? true : Boolean(m[1]);
+      const quotePos = m.index + m[0].length - 1;
+      const symbol = spanByStart.get(quotePos);
+      if (symbol === undefined) continue;
+      // Consume the exists() call, then an optional === false comparison,
+      // then the if-condition close paren and the alternative-syntax colon.
+      let pos = quotePos + 1;
+      while (pos < view.length && view[pos] !== "'" && view[pos] !== '"') pos++;
+      pos++; // closing quote
+      const rest = view.slice(pos);
+      const callMatch = rest.match(/^\s*\)\s*(===?\s*false\s*)?\)\s*:/);
+      if (!callMatch) continue;
+      const comparesFalse = Boolean(callMatch[1]);
+      // A positive exists() only guards with an explicit === false; a
+      // negated exists() guards only without one. Anything else proves
+      // the opposite branch.
+      if (negated === comparesFalse) continue;
+      const colonPos = pos + callMatch[0].length;
+      const endifMatch = view.slice(colonPos).match(/\bendif\s*;/);
+      if (!endifMatch) continue;
+      ranges.push({
+        start: m.index,
+        end: colonPos + endifMatch.index,
+        kind: EXISTS_KIND_BY_FN[kindFn],
+        symbol: symbol.replace(/^\\+/, "").toLowerCase(),
+      });
+    }
+  }
+  return ranges;
+}
+
+function isEnclosedByAltGuard(offset, kind, symbol, ranges) {
+  const needle = symbol.replace(/^\\+/, "").toLowerCase();
+  return ranges.some((r) => r.kind === kind && r.symbol === needle && offset > r.start && offset < r.end);
+}
+
+/**
  * Collect global-namespace symbols declared at top level of a PHP file.
  * Files with a namespace block are skipped (their symbols are namespaced).
- * Symbols guarded by function_exists / class_exists are excluded (safe coexistence).
+ * A declaration is excluded only when a recognized guard actually encloses
+ * it (alternative-syntax `if (!exists(...)):` … `endif;` for its exact
+ * symbol and kind) or it sits inside a braced block (depth > 0, which also
+ * covers the inliner's generated wrappers). Guard-shaped text elsewhere in
+ * the file — comments, strings, other symbols, other branches — exempts
+ * nothing (P1-04).
  */
 function collectGlobalSymbols(filePath, source, rawSource = source) {
   if (NAMESPACE_RE.test(source)) return { symbols: [], hasAliasCall: false };
   // Inline JavaScript inside PHP views declares JS globals, not PHP symbols:
   // blank out <script> bodies that contain no PHP open tag so the global
   // symbol regexes below only ever see real PHP declarations.
-  source = source.replace(
+  const effectiveRaw = String(rawSource).replace(
     /<script\b[^>]*>([\s\S]*?)<\/script>/gi,
     (full, body) => (body.includes("<?") ? full : "<script></script>"),
   );
+  const { view, stringSpans } = blankPhpCodeView(effectiveRaw);
+  const guardRanges = findAltSyntaxGuardRanges(view, stringSpans);
   const symbols = new Set();
   let match;
   // Brace depth at each offset: declarations nested inside a class or
   // function body (methods, closures) are not top-level global symbols.
-  // The source reaching this point has comments and string literals
-  // blanked by stripPhpNoise, so remaining braces are structural.
-  const depthAt = new Int32Array(source.length + 1);
+  // The view has comments and string contents blanked (length-preserving),
+  // so remaining braces are structural.
+  const depthAt = new Int32Array(view.length + 1);
   let depth = 0;
-  for (let i = 0; i < source.length; i++) {
+  for (let i = 0; i < view.length; i++) {
     depthAt[i] = depth;
-    if (source[i] === "{") depth++;
-    else if (source[i] === "}") depth = Math.max(0, depth - 1);
+    if (view[i] === "{") depth++;
+    else if (view[i] === "}") depth = Math.max(0, depth - 1);
   }
-  depthAt[source.length] = depth;
+  depthAt[view.length] = depth;
   const reDecl = new RegExp(GLOBAL_DECL_RE.source, "g");
-  while ((match = reDecl.exec(source)) !== null) {
+  while ((match = reDecl.exec(view)) !== null) {
     if (depthAt[match.index] > 0) continue;
+    const kind = match[1];
     const sym = match[2];
-    const isGuarded = new RegExp(`(?:class_exists|interface_exists|trait_exists)\\s*\\(\\s*['"](?:\\\\)?${sym}['"]`, "i").test(rawSource);
-    if (!isGuarded) symbols.add(sym);
+    if (!isEnclosedByAltGuard(match.index, kind, sym, guardRanges)) symbols.add(sym);
   }
   const reFunc = new RegExp(GLOBAL_FUNC_RE.source, "g");
-  while ((match = reFunc.exec(source)) !== null) {
+  while ((match = reFunc.exec(view)) !== null) {
     if (depthAt[match.index] > 0) continue;
     const sym = match[1];
     if (sym && !["if", "foreach", "for", "while", "switch", "function"].includes(sym)) {
-      const isGuarded = new RegExp(`function_exists\\s*\\(\\s*['"](?:\\\\)?${sym}['"]`, "i").test(rawSource);
-      if (!isGuarded) symbols.add(sym);
+      if (!isEnclosedByAltGuard(match.index, "function", sym, guardRanges)) symbols.add(sym);
     }
   }
-  return { symbols, hasAliasCall: CLASS_ALIAS_RE.test(rawSource) };
+  return { symbols, hasAliasCall: CLASS_ALIAS_RE.test(effectiveRaw) };
+}
+
+/**
+ * Verify the generated closure loader graph for one artifact (P1-04):
+ * the loader must register an SPL autoloader, its eager-preload loop must
+ * existence-check with the generated `$wpdev_eager_fqcn` patterns, the
+ * generated classmap must list symbols, and no Composer `files` entry may
+ * bypass the loader for closure class files. Returns the exact symbol set
+ * (lowercased, leading backslash stripped) the graph covers.
+ */
+function verifyClosureLoaderGraph(pluginDir) {
+  const fail = { ok: false, symbols: new Set() };
+  const closureDir = path.join(pluginDir, "src/FrameworkClosure");
+  let loaderSrc;
+  try {
+    loaderSrc = readFileSync(path.join(closureDir, "functions-closure.php"), "utf8");
+  } catch {
+    return fail;
+  }
+  if (!/spl_autoload_register\s*\(/.test(loaderSrc)) return fail;
+  // The generated loader itself passes through Plan 3 in Profile S, where
+  // local variables are mangled to $_v_<8hex>: accept the clean template
+  // variable or its mangled emission, per kind.
+  const eagerVar = "(?:\\$wpdev_eager_fqcn|\\$_v_[0-9a-f]{8})";
+  const eagerGuarded =
+    new RegExp(`class_exists\\s*\\(\\s*${eagerVar}\\s*,\\s*false\\s*\\)`).test(loaderSrc) &&
+    new RegExp(`trait_exists\\s*\\(\\s*${eagerVar}\\s*,\\s*false\\s*\\)`).test(loaderSrc) &&
+    new RegExp(`interface_exists\\s*\\(\\s*${eagerVar}\\s*,\\s*false\\s*\\)`).test(loaderSrc);
+  if (!eagerGuarded) return fail;
+  let classmapSrc;
+  try {
+    classmapSrc = readFileSync(path.join(closureDir, "closure-classmap.php"), "utf8");
+  } catch {
+    return fail;
+  }
+  const mapSection = (() => {
+    const mapStart = classmapSrc.indexOf("'map'");
+    const traitsStart = classmapSrc.indexOf("'traits'", mapStart);
+    return mapStart === -1 ? "" : classmapSrc.slice(mapStart, traitsStart === -1 ? undefined : traitsStart);
+  })();
+  const symbols = new Set();
+  // Flattened emissions declare the SHORT name globally while the classmap
+  // key stays the original FQCN (e.g. Limitations vs
+  // WPDevFramework\Objects\Limitations). Record short-name -> closure
+  // relative path so exemption can match the exact declaring file.
+  const byShortName = new Map();
+  const pairRe = /'((?:[^'\\]|\\.)*)'\s*=>\s*'((?:[^'\\]|\\.)*)'/g;
+  let m;
+  while ((m = pairRe.exec(mapSection)) !== null) {
+    const key = m[1].replace(/\\([\\'])/g, "$1").replace(/^\\+/, "");
+    const rel = m[2].replace(/\\([\\'])/g, "$1");
+    symbols.add(key.toLowerCase());
+    const short = key.split("\\").pop().toLowerCase();
+    if (!byShortName.has(short)) byShortName.set(short, new Set());
+    byShortName.get(short).add(rel.replace(/^\//, "").toLowerCase());
+  }
+  if (symbols.size === 0) return fail;
+  try {
+    const compPath = path.join(pluginDir, "composer.json");
+    if (existsSync(compPath)) {
+      const comp = JSON.parse(readFileSync(compPath, "utf8"));
+      for (const f of comp?.autoload?.files || []) {
+        const norm = String(f).replace(/^\.\//, "").replace(/\\/g, "/");
+        if (norm.startsWith("src/FrameworkClosure/") && norm !== "src/FrameworkClosure/functions-closure.php") {
+          return fail;
+        }
+      }
+    }
+  } catch {
+    return fail;
+  }
+  return { ok: true, symbols, byShortName };
 }
 
 /** Scan one plugin folder for global symbols + class_alias usage. */
@@ -248,16 +448,10 @@ function scanPluginForCoexistence(pluginDir) {
     filesWithAliasCall: [],
   };
   const files = walkFiles(pluginDir).filter((f) => f.endsWith(".php"));
-  // FrameworkClosure files are loaded exclusively through the guarded
-  // closure loader (class_exists checks before require), so their stripped
-  // top-level declarations cannot collide across artifacts at runtime.
-  let closureGuarded = false;
-  try {
-    const loaderPath = path.join(pluginDir, "src/FrameworkClosure/functions-closure.php");
-    closureGuarded = /class_exists\s*\(/.test(readFileSync(loaderPath, "utf8"));
-  } catch {
-    closureGuarded = false;
-  }
+  // FrameworkClosure declarations are exempt only per-symbol, when the
+  // generated loader graph provably guards that exact symbol's load path
+  // (P1-04) — never by directory-wide exception.
+  const closureGraph = verifyClosureLoaderGraph(pluginDir);
   for (const rel of files) {
     // Skip sibling vendor trees: third-party code is upstream's problem,
     // except composer autoload maps which eagerly load in production.
@@ -277,8 +471,19 @@ function scanPluginForCoexistence(pluginDir) {
     const stripped = stripPhpNoise(source);
     const { symbols, hasAliasCall } = collectGlobalSymbols(abs, stripped, source);
     const isClosureFile = rel.startsWith("src/FrameworkClosure/");
-    if (!(closureGuarded && isClosureFile)) {
-      for (const sym of symbols) result.declares.add(sym);
+    for (const sym of symbols) {
+      if (isClosureFile && closureGraph.ok) {
+        const symLower = sym.replace(/^\\+/, "").toLowerCase();
+        const closureRel = "/" + rel.slice("src/FrameworkClosure/".length);
+        const shortPaths = closureGraph.byShortName?.get(symLower);
+        if (
+          closureGraph.symbols.has(symLower) ||
+          (shortPaths && shortPaths.has(closureRel.replace(/^\//, "").toLowerCase()))
+        ) {
+          continue;
+        }
+      }
+      result.declares.add(sym);
     }
     if (hasAliasCall) result.filesWithAliasCall.push(rel);
 
@@ -438,12 +643,17 @@ function auditArtifactTree(root, { artifactSlug }) {
   }
 
   // --- Check: Strauss scoping ----------------------------------------------
-  const wpdevJsonPath = path.join(root, "wpdev.json");
+  // Explicitly configured packages must ship a prefixed autoloader. The
+  // assembler proves already-prefixed inputs before publication (P2-01);
+  // this audit is the defense-in-depth mirror: configured packages are
+  // fatal when the prefixed autoloader is absent — regardless of what the
+  // unscoped vendor tree happens to contain — and an unreadable
+  // composer.json is itself fatal instead of silently disabling the check.
   let needsPrefix = false;
   let prefixTarget = "vendor-prefixed";
-  try {
-    const compPath = path.join(root, "composer.json");
-    if (existsSync(compPath)) {
+  const compPath = path.join(root, "composer.json");
+  if (existsSync(compPath)) {
+    try {
       const comp = JSON.parse(readFileSync(compPath, "utf8"));
       const strauss = comp?.extra?.strauss;
       // Strauss only runs for explicitly configured packages. An empty
@@ -454,25 +664,23 @@ function auditArtifactTree(root, { artifactSlug }) {
         needsPrefix = true;
         prefixTarget = strauss.target_directory || prefixTarget;
       }
+    } catch (err) {
+      findings.push({
+        check: "scoping",
+        severity: "fatal",
+        message:
+          `composer.json is present but unreadable (${err.message}); Strauss scoping configuration cannot be verified. ` +
+          "Refusing to audit scoping blind.",
+      });
     }
-  } catch {
-    /* config read failures handled by other checks */
   }
-  // Inline-framework artifacts (FrameworkClosure) legitimately ship a vendor
-  // tree with no third-party packages — scoping only matters when the vendor
-  // actually carries third-party code that would collide across consumers.
-  let thirdPartyInVendor = false;
-  if (existsSync(vendorDir)) {
-    const vendorTop = readdirSync(vendorDir, { withFileTypes: true }).map((e) => e.name);
-    thirdPartyInVendor = vendorTop.some((name) => name !== "composer" && name !== "wpdev" && name !== "bin" && !name.startsWith("autoload"));
-  }
-  if (needsPrefix && thirdPartyInVendor && existsSync(vendorDir) && !existsSync(path.join(root, prefixTarget, "autoload.php"))) {
+  if (needsPrefix && !existsSync(path.join(root, prefixTarget, "autoload.php"))) {
     findings.push({
       check: "scoping",
       severity: "fatal",
       message:
-        `Strauss scoping is configured (target '${prefixTarget}/') but '${prefixTarget}/autoload.php' is missing ` +
-        `while vendor/ ships unscoped. Co-installed consumers sharing dependencies will collide.`,
+        `Strauss scoping is configured (target '${prefixTarget}/') but '${prefixTarget}/autoload.php' is missing. ` +
+        `Co-installed consumers sharing dependencies will collide on unscoped symbols.`,
     });
   }
 

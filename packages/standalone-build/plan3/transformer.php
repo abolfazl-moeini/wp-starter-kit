@@ -509,6 +509,19 @@ class Plan3_Transformer {
 	}
 
 	/**
+	 * Mangled emission name for a local variable. Single authority for the
+	 * hash formula (P2-02): header, body, closure-capture, and compact
+	 * rewrite sites must all emit byte-identical names or declarations and
+	 * uses diverge (the 3b138c6/f71b800 incident class).
+	 *
+	 * @param string $text Variable token including the leading '$'.
+	 * @return string
+	 */
+	protected function mangle_variable_name( $text ) {
+		return '$_v_' . substr( hash( 'sha256', $this->seed . ':v:' . $text ), 0, 8 );
+	}
+
+	/**
 	 * Resolve a class reference to its mangled emission symbol, or null if external.
 	 *
 	 * Drop-in decision authority for every class-reference emission site. The returned
@@ -1402,7 +1415,7 @@ class Plan3_Transformer {
 			if ( in_array( $dollar, self::$reserved_vars, true ) || isset( $this->project_global_vars[ $dollar ] ) ) {
 				$pairs[] = $quoted . ' => ' . $dollar;
 			} else {
-				$mangled = '$_v_' . substr( hash( 'sha256', $this->seed . ':v:' . $dollar ), 0, 8 );
+				$mangled = $this->mangle_variable_name( $dollar );
 				$pairs[] = $quoted . ' => ' . $mangled;
 			}
 		}
@@ -3429,7 +3442,7 @@ class Plan3_Transformer {
 						$h_action   = $h_decision !== null ? ( is_array( $h_decision ) ? $h_decision['action'] : $h_decision ) : ( $var_name_actions[ $text ] ?? null );
 						if ( $h_action !== null ) {
 							if ( $h_action === 'mangle' && $this->mangle_symbols && ! in_array( $text, self::$reserved_vars, true ) && ! isset( $preserved_vars[ $text ] ) && ! isset( $this->project_global_vars[ $text ] ) ) {
-								$output .= '$_v_' . substr( hash( 'sha256', $this->seed . ':v:' . $text ), 0, 8 );
+								$output .= $this->mangle_variable_name( $text );
 							} else {
 								$output .= $text;
 							}
@@ -3439,7 +3452,7 @@ class Plan3_Transformer {
 							if ( ! $this->mangle_symbols || in_array( $text, self::$reserved_vars, true ) || isset( $preserved_vars[ $text ] ) || isset( $this->project_global_vars[ $text ] ) || $is_view_file || $h_scope === 0 || $h_dynamic ) {
 								$output .= $text;
 							} else {
-								$output .= '$_v_' . substr( hash( 'sha256', $this->seed . ':v:' . $text ), 0, 8 );
+								$output .= $this->mangle_variable_name( $text );
 							}
 						}
 						continue;
@@ -3466,7 +3479,7 @@ class Plan3_Transformer {
 						if ( $action === 'preserve' ) {
 							$output .= $text;
 						} else {
-							$output .= '$_v_' . substr( hash( 'sha256', $this->seed . ':v:' . $text ), 0, 8 );
+							$output .= $this->mangle_variable_name( $text );
 						}
 						continue;
 					}
@@ -3481,7 +3494,7 @@ class Plan3_Transformer {
 					if ( $name_action === 'preserve' ) {
 						$output .= $text;
 					} elseif ( $name_action === 'mangle' && $this->mangle_symbols && ! in_array( $text, self::$reserved_vars, true ) && ! isset( $preserved_vars[ $text ] ) && ! isset( $this->project_global_vars[ $text ] ) && ! $is_view_file && ! $is_dynamic ) {
-						$output .= '$_v_' . substr( hash( 'sha256', $this->seed . ':v:' . $text ), 0, 8 );
+						$output .= $this->mangle_variable_name( $text );
 					} elseif ( ! $this->mangle_symbols ||
 					     in_array( $text, self::$reserved_vars, true ) ||
 					     isset( $preserved_vars[ $text ] ) ||
@@ -3491,7 +3504,7 @@ class Plan3_Transformer {
 					     $is_dynamic ) {
 						$output .= $text;
 					} else {
-						$output .= '$_v_' . substr( hash( 'sha256', $this->seed . ':v:' . $text ), 0, 8 );
+						$output .= $this->mangle_variable_name( $text );
 					}
 					continue;
 				}

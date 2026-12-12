@@ -59,9 +59,18 @@ import {
 import { BuildDag } from "./build-dag-runner.mjs";
 import { TARGET_REGISTRY, listStandaloneConsumers, loadTargetRegistry } from "./target-registry.mjs";
 import { resolveContentRoot } from "./resolve-content-root.mjs";
-import { parseClosedProfileFlags } from "./profile-s-fail-closed.mjs";
+import { buildTargetPhpEvidence, parseClosedProfileFlags } from "./profile-s-fail-closed.mjs";
 import { assembleProfileSCandidate } from "./assemble-profile-s-candidate.mjs";
-import { createBuildPlan, resolveArtifactZipName, resolveReleaseProfile } from "./build-plan.mjs";
+import { createBuildPlan, deriveResolvedProfile, resolveArtifactZipName, resolveReleaseProfile } from "./build-plan.mjs";
+import {
+  assertApprovedDeployDigest,
+  createCommandRuntimeRefresh,
+  createHttpRuntimeProbe,
+  extractDeployIdentityFromZip,
+  readEmbeddedBuildIdFromDir,
+  resolveRuntimeVerificationConfig,
+  verifyDeployedRuntime,
+} from "./runtime-verification.mjs";
 
 const execFileAsync = promisify(execFile);
 const scriptDir = path.dirname(fileURLToPath(import.meta.url));
@@ -490,6 +499,12 @@ export async function atomicDeployPlugin(profileSZip, pluginName, options = {}) 
     throw new Error(`Invalid bootstrap path '${options.bootstrapFile}': must be relative within target root`);
   }
 
+  // Serving-runtime verification contract (P1-02): resolve before any disk
+  // mutation so a misconfigured production deploy fails closed up front.
+  // Disk evidence alone never qualifies web delivery; see
+  // runtime-verification.mjs.
+  const runtimeConfig = resolveRuntimeVerificationConfig(options);
+
   const resolvedContentRoot = canonicalizePath(
     options.contentRoot
       ? path.resolve(options.contentRoot)
@@ -578,6 +593,21 @@ export async function atomicDeployPlugin(profileSZip, pluginName, options = {}) 
     const verifyReport = await verifyArtifactManifest({ rootDir: extractedPluginDir, consumer: pluginName });
     if (verifyReport.status !== "valid") {
       throw new Error(`Atomic deploy aborted: extracted candidate failed integrity check (${verifyReport.status})`);
+    }
+
+    // Approved serving-runtime identity: caller-pinned or the candidate
+    // manifest's buildId. The web probe must report this exact identity
+    // from executing code before commit.
+    let candidateBuildId = options.expectedBuildId || null;
+    if (!candidateBuildId) {
+      try {
+        const candidateManifest = JSON.parse(
+          await fs.promises.readFile(path.join(extractedPluginDir, "artifact-manifest.json"), "utf8")
+        );
+        candidateBuildId = candidateManifest.buildId || null;
+      } catch {
+        candidateBuildId = null;
+      }
     }
 
     // Pre-swap PHP syntax validation on candidate bootstrap
@@ -723,14 +753,33 @@ export async function atomicDeployPlugin(profileSZip, pluginName, options = {}) 
       throw new Error(`Post-swap verification failed: deployed tree integrity is ${postSwapReport.status}`);
     }
 
-    // Attempt best-effort OPcache reset if supported
-    try {
-      await execFileAsync("php", ["-r", "if (function_exists('opcache_reset')) { opcache_reset(); }"], {
-        cwd: targetDir,
-        signal: options.signal,
-      });
-    } catch {
-      // Non-fatal if CLI PHP SAPI does not expose opcache_reset
+    // Serving-runtime verification (P1-02): disk bytes are proven above;
+    // now prove the web pool executes this candidate. The operator refresh
+    // adapter (pool reload / container restart) runs first, then the probe
+    // reads the build identity emitted by executing code. A CLI-SAPI
+    // opcache_reset() cannot prove or refresh the web SAPI cache, so the
+    // previous best-effort attempt is gone — refresh is operator-owned.
+    // Any failure here throws before the committed point and rolls back.
+    const runtimeVerification = await verifyDeployedRuntime({
+      expectedBuildId: candidateBuildId,
+      expectedManifestDigest: verifyReport.manifestDigest || null,
+      consumer: pluginName,
+      refresh: typeof options.runtimeRefresh === "function" ? options.runtimeRefresh : null,
+      probe: typeof options.runtimeProbe === "function" ? options.runtimeProbe : null,
+      scope: runtimeConfig.scope,
+      mode: runtimeConfig.mode,
+      timeoutMs: runtimeConfig.timeoutMs,
+      signal: options.signal,
+    });
+    if (runtimeVerification.status === "verified") {
+      console.log(
+        `==> Runtime verification (${runtimeVerification.scope}): serving buildId ${runtimeVerification.buildId} confirmed`
+      );
+    } else {
+      console.warn(
+        `WARNING: Runtime verification for ${pluginName} is filesystem-only (no web probe configured); ` +
+          "this evidence cannot qualify production web delivery"
+      );
     }
 
     if (typeof options.onPhaseChange === "function") {
@@ -762,6 +811,10 @@ export async function atomicDeployPlugin(profileSZip, pluginName, options = {}) 
       deployedTargetDir: targetDir,
       backupDir: (options.preserveBackup && backupExists) ? backupDir : null,
       stagingDir: tempExtractDir,
+      zipSha256: computedZipSha,
+      manifestDigest: postSwapReport.manifestDigest || verifyReport.manifestDigest || null,
+      buildId: candidateBuildId,
+      runtimeVerification,
     };
   } catch (err) {
     if (txPhase === "committed" || txPhase === "purging_backup") {
@@ -769,6 +822,10 @@ export async function atomicDeployPlugin(profileSZip, pluginName, options = {}) 
       // Never roll back or replace target with an incomplete backup!
       throw err;
     }
+
+    // Predecessor identity for post-restore runtime proof, read while the
+    // backup tree is still intact.
+    const previousBuildId = backupExists ? readEmbeddedBuildIdFromDir(backupDir) : null;
 
     let rollbackFailure = null;
     if (swapDone && backupExists) {
@@ -816,10 +873,67 @@ export async function atomicDeployPlugin(profileSZip, pluginName, options = {}) 
       }
     }
 
+    // Publish the internal rollback outcome to the journal (G2): without
+    // this, the pipeline-level rollback sees a stale pre-swap phase and a
+    // consumed backup, and bricks the journal spurious­ly even though disk
+    // state is already the predecessor.
+    if (["rolled_back", "restored", "cleaned_up"].includes(txPhase) && typeof options.onPhaseChange === "function") {
+      try {
+        await options.onPhaseChange(txPhase);
+      } catch (phaseErr) {
+        console.warn(`WARNING: Failed to publish rollback phase '${txPhase}' for ${pluginName}: ${phaseErr.message}`);
+      }
+    }
+
+    // Web-runtime recovery proof (P1-02): restoring disk bytes is only half
+    // of rollback — the serving pool must execute the predecessor again.
+    // Uses a fresh bounded context: the candidate context may already be
+    // aborted, and recovery must not inherit its cancellation.
+    if (runtimeConfig.mode === "web") {
+      if (txPhase === "rolled_back" || txPhase === "restored") {
+        const recoveryController = new AbortController();
+        const recoveryTimer = setTimeout(() => recoveryController.abort(), runtimeConfig.timeoutMs);
+        try {
+          const recoveryEvidence = await verifyDeployedRuntime({
+            expectedBuildId: previousBuildId,
+            consumer: pluginName,
+            refresh: typeof options.runtimeRefresh === "function" ? options.runtimeRefresh : null,
+            probe: typeof options.runtimeProbe === "function" ? options.runtimeProbe : null,
+            scope: runtimeConfig.scope,
+            mode: "web",
+            timeoutMs: runtimeConfig.timeoutMs,
+            signal: recoveryController.signal,
+          });
+          err.runtimeRecovery = {
+            status: previousBuildId ? "recovered-verified" : "recovered-unverified",
+            previousBuildId,
+            buildId: recoveryEvidence.buildId,
+            verifiedAt: recoveryEvidence.verifiedAt,
+          };
+        } catch (recoveryProbeErr) {
+          err.runtimeRecovery = {
+            status: "recovery-needed",
+            previousBuildId,
+            error: recoveryProbeErr.message,
+          };
+          console.error(
+            `EMERGENCY: Disk restored for ${pluginName} but serving-runtime proof unavailable: ${recoveryProbeErr.message}`
+          );
+        } finally {
+          clearTimeout(recoveryTimer);
+        }
+      } else if (txPhase === "cleaned_up") {
+        err.runtimeRecovery = { status: "no-predecessor", previousBuildId: null };
+      } else if (txPhase === "rollback_failed") {
+        err.runtimeRecovery = { status: "recovery-needed", previousBuildId, error: rollbackFailure?.message || "rollback failed" };
+      }
+    }
+
     if (rollbackFailure) {
       const compositeErr = new Error(`Rollback failed for ${pluginName} (original error: ${err.message}): ${rollbackFailure.message}`);
       compositeErr.originalError = err;
       compositeErr.rollbackError = rollbackFailure;
+      if (err.runtimeRecovery) compositeErr.runtimeRecovery = err.runtimeRecovery;
       throw compositeErr;
     }
     throw err;
@@ -1033,13 +1147,27 @@ export async function syncDistToDeployArtifacts(distDir, options = {}) {
   if (destDir) {
     for (const zip of zipFiles) {
       const srcPath = path.join(distDir, zip);
-      if (expectedDigests) {
-        const digest = crypto.createHash("sha256").update(await fs.promises.readFile(srcPath)).digest("hex");
-        if (!expectedDigests.has(digest)) {
-          mismatched.push(zip);
-          logger.warn(`📦 Deploy-artifacts sync: digest mismatch for ${zip} (not a committed receipt) — skipped, will re-mirror on next successful commit`);
-          continue;
+      const zipBytes = await fs.promises.readFile(srcPath);
+      const digest = crypto.createHash("sha256").update(zipBytes).digest("hex");
+      if (expectedDigests && !expectedDigests.has(digest)) {
+        mismatched.push(zip);
+        logger.warn(`📦 Deploy-artifacts sync: digest mismatch for ${zip} (not a committed receipt) — skipped, will re-mirror on next successful commit`);
+        continue;
+      }
+      // Digest-keyed retention (P2-03): approved bytes are kept immutably
+      // under dist/releases/<sha256>.zip so a rollback drill can verify a
+      // predecessor by digest instead of trusting mutable alias filenames.
+      try {
+        const releasesDir = path.join(distDir, "releases");
+        await fs.promises.mkdir(releasesDir, { recursive: true });
+        const retainedPath = path.join(releasesDir, `${digest}.zip`);
+        if (!fs.existsSync(retainedPath)) {
+          const tmpPath = path.join(releasesDir, `.tmp-${digest}-${process.pid}-${crypto.randomBytes(4).toString("hex")}`);
+          await fs.promises.writeFile(tmpPath, zipBytes);
+          await fs.promises.rename(tmpPath, retainedPath);
         }
+      } catch (retainErr) {
+        logger.warn(`📦 Release retention failed for ${zip}: ${retainErr.message}`);
       }
       const res = await atomicSync(srcPath, destDir);
       if (res.status === "synced") synced.push(zip);
@@ -1048,6 +1176,31 @@ export async function syncDistToDeployArtifacts(distDir, options = {}) {
     logger.log(`📦 Deploy-artifacts sync: ${synced.length} synced, ${skipped.length} up-to-date, ${mismatched.length} mismatched → ${destDir}`);
   } else {
     logger.log("📦 Deploy-artifacts sync: skipped (no deploy-artifacts directory found)");
+  }
+  if (mismatched.length > 0) {
+    // Persist retryable delivery work (P1-01 §3 / P2-03): a mismatch is
+    // durable evidence, not just a log line lost with the process.
+    try {
+      const recordPath = path.join(distDir, ".mirror-mismatches.json");
+      const tmpPath = `${recordPath}.tmp-${process.pid}`;
+      await fs.promises.writeFile(
+        tmpPath,
+        JSON.stringify(
+          {
+            recordedAt: new Date().toISOString(),
+            mismatched,
+            expectedDigests: expectedDigests ? [...expectedDigests] : null,
+            destDir: destDir || null,
+          },
+          null,
+          2,
+        ) + "\n",
+        "utf8",
+      );
+      await fs.promises.rename(tmpPath, recordPath);
+    } catch {
+      // Best-effort evidence persistence; the mirror itself already logged.
+    }
   }
   for (const dir of [distDir, destDir].filter(Boolean)) {
     if (!fs.existsSync(dir)) continue;
@@ -1131,6 +1284,49 @@ export function parsePipelineArgs(argv = process.argv) {
   const targetsArg = argv.find((a) => a.startsWith("--targets=") || a.startsWith("--target="));
   const targetPlugins = targetsArg ? targetsArg.split("=")[1].split(",").map((s) => s.trim()).filter(Boolean) : null;
 
+  const requireRuntimeVerification = argv.includes("--require-runtime-verification");
+  const runtimeScopeArg = argv.find((a) => a.startsWith("--runtime-scope="));
+  const runtimeScope = runtimeScopeArg ? runtimeScopeArg.split("=")[1].trim() : null;
+  if (runtimeScopeArg && !runtimeScope) {
+    throw new Error("Value for --runtime-scope cannot be empty");
+  }
+  if (!shouldDeploy && requireRuntimeVerification) {
+    throw new Error("--require-runtime-verification requires --deploy: runtime proof only applies to deployment");
+  }
+  // Serving-runtime probe wiring (G1): without these the pipeline CLI
+  // could never satisfy --require-runtime-verification (web mode was
+  // programmatic-only). Fail at parse time, not mid-deploy.
+  const healthUrlArg = argv.find((a) => a.startsWith("--health-url="));
+  const healthUrl = healthUrlArg ? healthUrlArg.split("=").slice(1).join("=").trim() : null;
+  if (healthUrlArg && !healthUrl) throw new Error("Value for --health-url cannot be empty");
+  const healthTokenArg = argv.find((a) => a.startsWith("--health-token="));
+  const healthToken = healthTokenArg ? healthTokenArg.split("=").slice(1).join("=").trim() : null;
+  const runtimeRefreshCmdArg = argv.find((a) => a.startsWith("--runtime-refresh-cmd="));
+  const runtimeRefreshCmd = runtimeRefreshCmdArg ? runtimeRefreshCmdArg.split("=").slice(1).join("=").trim() : null;
+  if (runtimeRefreshCmdArg && !runtimeRefreshCmd) throw new Error("Value for --runtime-refresh-cmd cannot be empty");
+  const healthTimeoutArg = argv.find((a) => a.startsWith("--health-timeout-ms="));
+  const healthTimeoutMs = healthTimeoutArg ? Number(healthTimeoutArg.split("=")[1]) : null;
+  if (healthTimeoutArg && (!Number.isFinite(healthTimeoutMs) || healthTimeoutMs <= 0)) {
+    throw new Error("Value for --health-timeout-ms must be a positive number");
+  }
+  const runtimeModeArg = argv.find((a) => a.startsWith("--runtime-mode="));
+  const runtimeMode = runtimeModeArg ? runtimeModeArg.split("=")[1].trim() : null;
+  if (runtimeModeArg && runtimeMode !== "web" && runtimeMode !== "filesystem-only") {
+    throw new Error(`Invalid --runtime-mode '${runtimeMode}' (expected 'web' or 'filesystem-only')`);
+  }
+  if (!shouldDeploy && (healthUrl || runtimeRefreshCmd)) {
+    throw new Error("Runtime probe flags (--health-url/--runtime-refresh-cmd) require --deploy");
+  }
+  if (requireRuntimeVerification && !healthUrl) {
+    throw new Error(
+      "--require-runtime-verification requires --health-url=<url> emitting the candidate build identity: " +
+        "filesystem-only evidence cannot qualify production web delivery",
+    );
+  }
+  if (runtimeMode === "web" && !healthUrl) {
+    throw new Error("--runtime-mode=web requires --health-url=<url> emitting the candidate build identity");
+  }
+
   // Phase 2: external build config (`--config=/path/to/build.config.json` or
   // WPDEV_BUILD_CONFIG env). Parsed here so `main()` and orchestration can
   // load the registry once at startup; null means auto-discovery / legacy.
@@ -1160,6 +1356,14 @@ export function parsePipelineArgs(argv = process.argv) {
     minifyAssets: closedFlags.minifyAssets,
     skipZip: closedFlags.skipZip,
     targetPhp: closedFlags.targetPhp,
+    // P1-05: the shared parser already reads these; the central pipeline
+    // used to drop them here, forcing operators onto the env-only route.
+    phpBin: closedFlags.phpBin ?? null,
+    enforceTargetPhp: Boolean(closedFlags.enforceTargetPhp),
+    frameworkFlatten: closedFlags.frameworkFlatten,
+    frameworkStrip: closedFlags.frameworkStrip,
+    frameworkMangle: closedFlags.frameworkMangle,
+    stripComments: closedFlags.stripComments,
     jobsLimit,
     suite,
     testMode,
@@ -1169,6 +1373,13 @@ export function parsePipelineArgs(argv = process.argv) {
     receiptsDir,
     targetPlugins,
     configPath,
+    requireRuntimeVerification,
+    runtimeScope,
+    healthUrl,
+    healthToken,
+    runtimeRefreshCmd,
+    healthTimeoutMs,
+    runtimeMode,
   };
 }
 
@@ -1265,12 +1476,22 @@ export async function runPipelineOrchestration(options = {}) {
       minifyAssets: options.minifyAssets ?? parsedFlags.minifyAssets,
       skipZip: options.skipZip ?? parsedFlags.skipZip,
       targetPhp: options.targetPhp ?? parsedFlags.targetPhp,
+      // P1-03/P1-05: execution inputs travel on the plan instead of being
+      // dropped between CLI parsing and orchestration.
+      phpBin: options.phpBin ?? parsedFlags.phpBin ?? null,
+      enforceTargetPhp: Boolean(options.enforceTargetPhp ?? parsedFlags.enforceTargetPhp),
+      frameworkFlatten: options.frameworkFlatten ?? parsedFlags.frameworkFlatten,
+      frameworkStrip: options.frameworkStrip ?? parsedFlags.frameworkStrip,
+      frameworkMangle: options.frameworkMangle ?? parsedFlags.frameworkMangle,
+      stripComments: options.stripComments ?? parsedFlags.stripComments,
       frozenClasses: options.frozenClasses ?? parsedFlags.frozenClasses,
       frozenFunctions: options.frozenFunctions ?? parsedFlags.frozenFunctions,
       frozenConstants: options.frozenConstants ?? parsedFlags.frozenConstants,
       frozenProperties: options.frozenProperties ?? parsedFlags.frozenProperties,
       frozenMethods: options.frozenMethods ?? parsedFlags.frozenMethods,
       frozenVars: options.frozenVars ?? parsedFlags.frozenVars,
+      gettextDomains: options.gettextDomains ?? parsedFlags.gettextDomains,
+      reflectionCallbacks: options.reflectionCallbacks ?? parsedFlags.reflectionCallbacks,
       ...capabilityOverrides,
     });
   }
@@ -1310,6 +1531,10 @@ export async function runPipelineOrchestration(options = {}) {
         distDir: customDistDir,
         logger: console,
         registry: effectiveRegistry,
+        runtimeProbe: options.runtimeProbe || null,
+        runtimeRefresh: options.runtimeRefresh || null,
+        runtimeScope: options.runtimeScope || "local",
+        runtimeProbeTimeoutMs: options.runtimeProbeTimeoutMs || 15000,
       });
     } catch {}
   };
@@ -1322,6 +1547,10 @@ export async function runPipelineOrchestration(options = {}) {
       distDir: customDistDir,
       logger: console,
       registry: effectiveRegistry,
+      runtimeProbe: options.runtimeProbe || null,
+      runtimeRefresh: options.runtimeRefresh || null,
+      runtimeScope: options.runtimeScope || "local",
+      runtimeProbeTimeoutMs: options.runtimeProbeTimeoutMs || 15000,
     });
 
   // 2. Load Build Cache with Context-Aware Schema Validation
@@ -1402,6 +1631,10 @@ export async function runPipelineOrchestration(options = {}) {
           distDir: customDistDir,
           logger: console,
           registry: effectiveRegistry,
+          runtimeProbe: options.runtimeProbe || null,
+          runtimeRefresh: options.runtimeRefresh || null,
+          runtimeScope: options.runtimeScope || "local",
+          runtimeProbeTimeoutMs: options.runtimeProbeTimeoutMs || 15000,
         });
       } catch (fwdErr) {
         console.error("❌ Forward cleanup failed after commit:", fwdErr);
@@ -1438,7 +1671,11 @@ export async function runPipelineOrchestration(options = {}) {
       for (const target of [...derived.targets].reverse()) {
         try {
           if (target.preExisting) {
-            if (target.phase !== "prepared") {
+            // Internal atomic rollback already restored the predecessor
+            // (backup consumed by design); re-restoring would fail on the
+            // missing backup and brick the journal. Disk state is final.
+            const alreadyRestored = ["rolled_back", "restored", "cleaned_up"].includes(target.phase);
+            if (!alreadyRestored && target.phase !== "prepared") {
               if (!fs.existsSync(target.backupDir)) {
                 throw new Error(`Rollback failed: Pre-existing backup directory missing for '${target.consumer}' at ${target.backupDir}`);
               }
@@ -1607,6 +1844,10 @@ export async function runPipelineOrchestration(options = {}) {
     task: async (results, taskOptions) => {
       console.log("🔍 Computing content-based SHA-256 fingerprints across sources and tools...");
       const tStart = Date.now();
+      // P1-05: the fingerprint engine resolves the verifying interpreter
+      // (and fails fast on enforcement mismatch) before any cache
+      // acceptance decision, so warm hits cannot mask a wrong interpreter.
+      const fpParsedFlags = options.parsed || {};
       const fingerprints = await computeAllFingerprintsParallel({
         scriptDir: customScriptDir,
         pluginsDir: customPluginsDir,
@@ -1618,6 +1859,9 @@ export async function runPipelineOrchestration(options = {}) {
         // back to the pre-config legacy default when null).
         activeTheme: effectiveConfig.activeTheme,
         registry: effectiveRegistry,
+        phpBin: options.phpBin ?? fpParsedFlags.phpBin ?? null,
+        targetPhp: options.targetPhp ?? fpParsedFlags.targetPhp ?? "7.4",
+        enforceTargetPhp: Boolean(options.enforceTargetPhp ?? fpParsedFlags.enforceTargetPhp),
       });
       const tElapsed = ((Date.now() - tStart) / 1000).toFixed(2);
       console.log(`✓ Fingerprints computed in ${tElapsed}s (tools: ${fingerprints.tools.slice(0, 8)}..., wpdev: ${fingerprints.wpdev.slice(0, 8)}...)\n`);
@@ -1675,6 +1919,15 @@ export async function runPipelineOrchestration(options = {}) {
 
         const cachedArtifact = cache.artifacts?.[plugin];
         const expectedProfile = activeProfile;
+        // P1-05: resolve this plugin's verifying interpreter before cache
+        // acceptance. Enforcement mismatches throw here (fail fast) rather
+        // than being bypassed by a warm hit that never reaches the
+        // assembler; non-enforced evidence binds the cache decision below.
+        const pluginTargetEvidence = await buildTargetPhpEvidence({
+          targetPhp: pluginBuildPlan.targetPhp,
+          phpBin: pluginBuildPlan.phpBin || undefined,
+          enforceTargetPhp: pluginBuildPlan.enforceTargetPhp,
+        });
         const cacheValidation = await validateCachedTargetArtifact({
           cacheRecord: cachedArtifact,
           zipPath: targetZipPath,
@@ -1684,6 +1937,8 @@ export async function runPipelineOrchestration(options = {}) {
           expectedPlanFingerprint: pluginBuildPlan.artifactIdentity.fingerprint,
           distDir: path.join(customDistDir, plugin),
           skipZip: activeSkipZip,
+          expectedTargetPhp: pluginBuildPlan.targetPhp,
+          expectedTargetEvidence: pluginTargetEvidence,
         });
 
         if (!pluginPlan.shouldRebuild && cacheValidation.valid) {
@@ -1694,6 +1949,10 @@ export async function runPipelineOrchestration(options = {}) {
             artifactId: cachedArtifact.artifactId,
             composite: pluginPlan.compositeFingerprint,
             planFingerprint: cachedArtifact.planFingerprint || pluginBuildPlan.artifactIdentity.fingerprint,
+            profile: activeProfile,
+            resolvedProfile: deriveResolvedProfile(pluginBuildPlan.capabilities),
+            targetPhp: pluginBuildPlan.targetPhp,
+            targetEvidence: cachedArtifact.targetEvidence || pluginTargetEvidence,
             zipSha256: activeSkipZip ? null : cachedArtifact.zipSha256,
             manifestDigest: cachedArtifact.manifestDigest,
             distRoot: path.join(customDistDir, plugin),
@@ -1733,6 +1992,8 @@ export async function runPipelineOrchestration(options = {}) {
             minifyAssets: pluginBuildPlan.assetPolicy.minifyAssets,
             skipZip: pluginBuildPlan.skipZip,
             targetPhp: pluginBuildPlan.targetPhp,
+            phpBin: pluginBuildPlan.phpBin || undefined,
+            enforceTargetPhp: pluginBuildPlan.enforceTargetPhp || undefined,
             signal: taskOptions?.signal,
           });
         }
@@ -1761,6 +2022,10 @@ export async function runPipelineOrchestration(options = {}) {
             artifactId,
             composite: pluginPlan.compositeFingerprint,
             planFingerprint: pluginBuildPlan.artifactIdentity.fingerprint,
+            profile: activeProfile,
+            resolvedProfile: deriveResolvedProfile(pluginBuildPlan.capabilities),
+            targetPhp: pluginBuildPlan.targetPhp,
+            targetEvidence: pluginTargetEvidence,
             distRoot: distDir,
             manifestDigest,
             zipSha256: null,
@@ -1786,6 +2051,10 @@ export async function runPipelineOrchestration(options = {}) {
           artifactId: embedded.artifactId,
           composite: pluginPlan.compositeFingerprint,
           planFingerprint: pluginBuildPlan.artifactIdentity.fingerprint,
+          profile: activeProfile,
+          resolvedProfile: deriveResolvedProfile(pluginBuildPlan.capabilities),
+          targetPhp: pluginBuildPlan.targetPhp,
+          targetEvidence: embedded.manifest?.toolchain?.targetEvidence || pluginTargetEvidence,
           zipSha256,
           manifestDigest: embedded.manifestDigest,
         };
@@ -2021,6 +2290,10 @@ export async function runPipelineOrchestration(options = {}) {
             toolchainFingerprint: fingerprint.toolchain,
             compositeFingerprint: bRes.composite,
             planFingerprint: bRes.planFingerprint || null,
+            profile: bRes.profile || null,
+            resolvedProfile: bRes.resolvedProfile || null,
+            targetPhp: bRes.targetPhp || null,
+            targetEvidence: bRes.targetEvidence || null,
             zipSha256: bRes.zipSha256 || "",
             manifestDigest: bRes.manifestDigest,
             skipZip: Boolean(bRes.skipZip),
@@ -2116,6 +2389,27 @@ export async function runPipelineOrchestration(options = {}) {
           const currentZipSha = crypto.createHash("sha256").update(currentZipBytes).digest("hex");
           const targetDir = path.join(customPluginsDir, plugin);
 
+          // P1-02: the deployment input must be the approved build artifact.
+          // Hashing the selected path alone (previous behavior) proved only
+          // self-consistency — a stale convenience-alias ZIP with different
+          // bytes would deploy code other than the tested candidate. Bind
+          // selection to the build result digest + embedded manifest, and
+          // carry both into the swap as expectations.
+          const deployIdentity = extractDeployIdentityFromZip(currentZipBytes, plugin);
+          assertApprovedDeployDigest({
+            plugin,
+            approvedZipSha256: bRes?.zipSha256 || stagedCache.artifacts?.[plugin]?.zipSha256 || null,
+            approvedManifestDigest: bRes?.manifestDigest || stagedCache.artifacts?.[plugin]?.manifestDigest || null,
+            actualZipSha256: currentZipSha,
+            actualManifestDigest: deployIdentity.manifestDigest,
+            // G4: deployment without an approved digest/profile binding is
+            // refused outright instead of deploying whatever the fallback
+            // filename resolves to.
+            requireApproved: true,
+            expectedResolvedProfile: bRes?.resolvedProfile || stagedCache.artifacts?.[plugin]?.resolvedProfile || null,
+            actualResolvedProfile: deployIdentity.resolvedProfile || null,
+          });
+
           const targetMeta = effectiveRegistry[plugin];
           const bootstrapRelFile = targetMeta?.bootstrapFile || `${plugin}.php`;
 
@@ -2157,6 +2451,47 @@ export async function runPipelineOrchestration(options = {}) {
           if (skipDeploy) {
             console.log(`⏩ [${plugin}] DEPLOY SKIP: Already deployed and verified on disk (${currentZipSha.slice(0, 8)}...)`);
             const loadedRcpt = loadedReceipt.receipt;
+
+            // P1-02: matching disk bytes skip the swap, not the runtime
+            // proof. When web verification is configured/required, the
+            // serving pool must still be proven to execute this candidate
+            // within the configured scope — stale OPcache bytecode of an
+            // older release at the same path must not pass as deployed.
+            const skipRuntimeConfig = resolveRuntimeVerificationConfig({
+              runtimeProbe: options.runtimeProbe,
+              runtimeRefresh: options.runtimeRefresh,
+              runtimeVerificationMode: options.runtimeVerificationMode,
+              requireRuntimeVerification: options.requireRuntimeVerification ?? parsedFlags.requireRuntimeVerification,
+              runtimeScope: options.runtimeScope || parsedFlags.runtimeScope,
+              runtimeProbeTimeoutMs: options.runtimeProbeTimeoutMs,
+            });
+            if (skipRuntimeConfig.mode === "web") {
+              const runtimeEvidence = await verifyDeployedRuntime({
+                expectedBuildId: loadedRcpt.buildId || readEmbeddedBuildIdFromDir(targetDir) || deployIdentity.buildId,
+                expectedManifestDigest: loadedRcpt.manifestDigest || deployIdentity.manifestDigest,
+                consumer: plugin,
+                refresh: typeof options.runtimeRefresh === "function" ? options.runtimeRefresh : null,
+                probe: options.runtimeProbe,
+                scope: skipRuntimeConfig.scope,
+                mode: "web",
+                timeoutMs: skipRuntimeConfig.timeoutMs,
+                signal: taskOptions?.signal,
+              });
+              loadedRcpt.runtimeVerification = {
+                status: runtimeEvidence.status,
+                scope: runtimeEvidence.scope,
+                buildId: runtimeEvidence.buildId,
+                expectedBuildId: runtimeEvidence.expectedBuildId,
+                manifestDigest: runtimeEvidence.manifestDigest,
+                refreshStatus: runtimeEvidence.refreshStatus,
+                probeStatus: runtimeEvidence.probeStatus,
+                verifiedAt: runtimeEvidence.verifiedAt,
+              };
+              if (!loadedRcpt.buildId) loadedRcpt.buildId = runtimeEvidence.buildId;
+              console.log(
+                `🔎 [${plugin}] Runtime proof current for skipped swap (scope=${runtimeEvidence.scope}, buildId=${runtimeEvidence.buildId})`
+              );
+            }
             await txManager.update(async (state) => {
               const tgt = state.targets.find((t) => t.consumer === plugin);
               if (tgt) {
@@ -2194,6 +2529,16 @@ export async function runPipelineOrchestration(options = {}) {
             preserveBackup: true,
             backupToken: expectedBackupToken,
             stagingToken: expectedStagingToken,
+            // Bind the swap to the approved bytes + serving identity; the
+            // receipt below records the identity the swap actually deployed.
+            expectedZipSha: currentZipSha,
+            expectedBuildId: deployIdentity.buildId,
+            runtimeProbe: options.runtimeProbe,
+            runtimeRefresh: options.runtimeRefresh,
+            runtimeScope: options.runtimeScope || parsedFlags.runtimeScope,
+            runtimeVerificationMode: options.runtimeVerificationMode,
+            requireRuntimeVerification: options.requireRuntimeVerification ?? parsedFlags.requireRuntimeVerification,
+            runtimeProbeTimeoutMs: options.runtimeProbeTimeoutMs,
             onPhaseChange: async (newPhase) => {
               await txManager.update(async (state) => {
                 const tgt = state.targets.find((t) => t.consumer === plugin);
@@ -2234,6 +2579,11 @@ export async function runPipelineOrchestration(options = {}) {
             toolchainFingerprint: fingerprint.toolchain,
             compositeFingerprint: bRes?.composite,
             validationState: "deployed",
+            buildId: deployResult.buildId || deployIdentity.buildId,
+            runtimeVerification: deployResult.runtimeVerification || null,
+            planFingerprint: bRes?.planFingerprint || manifestObj.planFingerprint || null,
+            predecessorZipSha256:
+              loadedReceipt?.status === "valid" ? loadedReceipt.receipt?.zipSha256 || null : null,
           });
 
           stagedReceipts[plugin] = receiptRecord;
@@ -2664,6 +3014,10 @@ export async function runDirectDeployTransaction({
       logger: options.logger || console,
       allowExternalConsumers: options.allowExternalConsumers ?? (!directKnownConsumers.has(pluginSlug)),
       registry: options.registry || null,
+      runtimeProbe: options.runtimeProbe || null,
+      runtimeRefresh: options.runtimeRefresh || null,
+      runtimeScope: options.runtimeScope || "local",
+      runtimeProbeTimeoutMs: options.runtimeProbeTimeoutMs || 15000,
     });
     if (recResult.recovered && typeof options.onRecovered === "function") {
       await options.onRecovered(recResult);
@@ -2671,19 +3025,55 @@ export async function runDirectDeployTransaction({
 
     const zipBytes = await fs.promises.readFile(zipPath);
     const zipSha256 = crypto.createHash("sha256").update(zipBytes).digest("hex");
+
+    // P1-02: bind the caller-audited bytes to the journaled bytes. The CLI
+    // audits a ZIP file, then this transaction re-reads it; without pinning
+    // the digest here, a changed file between audit and journal would
+    // deploy unaudited bytes under the audited identity.
+    if (options.expectedZipSha256 && options.expectedZipSha256 !== zipSha256) {
+      throw new Error(
+        `Direct deploy input digest mismatch: caller pinned ${options.expectedZipSha256} but ZIP at '${zipPath}' hashes to ${zipSha256} — refusing to journal unpinned bytes`
+      );
+    }
+
+    // Runtime verification config must resolve before the journal exists.
+    const runtimeConfig = resolveRuntimeVerificationConfig(options);
+
     let candidateManifestDigest = null;
+    let candidateBuildId = null;
+    let candidatePlanFingerprint = null;
     try {
       const embedded = readEmbeddedManifestFromZip(zipBytes, pluginSlug);
       if (embedded?.manifest?.manifestDigest) {
         candidateManifestDigest = embedded.manifest.manifestDigest;
       }
+      if (embedded?.manifest?.buildId) {
+        candidateBuildId = embedded.manifest.buildId;
+      }
+      if (embedded?.manifest?.planFingerprint) {
+        candidatePlanFingerprint = embedded.manifest.planFingerprint;
+      }
     } catch {}
     if (!candidateManifestDigest || typeof candidateManifestDigest !== "string" || !/^[a-f0-9]{64}$/i.test(candidateManifestDigest)) {
       candidateManifestDigest = zipSha256;
     }
+    if (options.expectedBuildId && candidateBuildId && options.expectedBuildId !== candidateBuildId) {
+      throw new Error(
+        `Direct deploy build identity mismatch: caller expected '${options.expectedBuildId}' but ZIP embeds '${candidateBuildId}'`
+      );
+    }
+    candidateBuildId = options.expectedBuildId || candidateBuildId;
 
     const targetDir = path.join(pluginsDir, pluginSlug);
     const preExisting = fs.existsSync(targetDir);
+
+    // Receipt publication bookkeeping shared with the catch path (G5):
+    // declared before the try so post-swap/pre-commit failures can revert
+    // a published receipt to the predecessor state before the journal is
+    // marked rolled_back.
+    let receiptPublished = false;
+    let receiptPreBytes = null;
+    const receiptFileForRevert = path.join(receiptsDir, `${pluginSlug}.receipt.json`);
 
     const txId = `tx-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
     const backupToken = `.${pluginSlug}.backup-${txId}`;
@@ -2739,7 +3129,13 @@ export async function runDirectDeployTransaction({
         // atomicDeployPlugin re-reads the file and fails closed on mismatch,
         // closing the read -> deploy TOCTOU window.
         expectedZipSha: zipSha256,
-        preserveBackup: Boolean(options.preserveBackup),
+        expectedBuildId: candidateBuildId,
+        // P1-02: ALWAYS retain the inner backup until the outer journal
+        // commits. The previous default purged it at the inner swap's own
+        // commit point, so a receipt/journal failure after the swap left
+        // the new version live with no rollback copy. Post-commit purge
+        // happens below once the durable commit is recorded.
+        preserveBackup: true,
         onPhaseChange: async (newPhase) => {
           await txManager.update(async (state) => {
             const tgt = state.targets[0];
@@ -2753,12 +3149,27 @@ export async function runDirectDeployTransaction({
         },
       });
 
+      if (options.injectFailure === "after_swap_before_receipt") {
+        throw new Error("Injected failure after swap, before receipt publish");
+      }
+
       const receiptData = createDeployReceiptRecord({
         consumer: pluginSlug,
         zipSha256,
         manifestDigest: candidateManifestDigest,
         targetPath: targetDir,
         transactionId: txId,
+        buildId: deployResult.buildId || candidateBuildId,
+        runtimeVerification: deployResult.runtimeVerification || null,
+        planFingerprint: candidatePlanFingerprint,
+        predecessorZipSha256: (() => {
+          try {
+            const existing = JSON.parse(fs.readFileSync(receiptFileForRevert, "utf8"));
+            return existing?.zipSha256 && existing.zipSha256 !== zipSha256 ? existing.zipSha256 : null;
+          } catch {
+            return null;
+          }
+        })(),
       });
 
       const receiptFile = path.join(receiptsDir, `${pluginSlug}.receipt.json`);
@@ -2770,6 +3181,7 @@ export async function runDirectDeployTransaction({
         receiptPreDigest = crypto.createHash("sha256").update(destBytes).digest("hex");
         receiptExistedBefore = true;
         receiptBackupStatus = "backed_up";
+        receiptPreBytes = destBytes;
       }
 
       const receiptBytes = Buffer.from(JSON.stringify(receiptData, null, 2), "utf8");
@@ -2810,7 +3222,12 @@ export async function runDirectDeployTransaction({
       });
 
       await writeAtomicCacheFile(receiptFile, receiptData);
+      receiptPublished = true;
       await fsyncDir(receiptsDir);
+
+      if (options.injectFailure === "after_receipt_before_commit") {
+        throw new Error("Injected failure after receipt publish, before journal commit");
+      }
 
       await txManager.update(async (state) => {
         state.phase = "committed";
@@ -2820,30 +3237,190 @@ export async function runDirectDeployTransaction({
         state.publication.cache.finalDigest = cacheStagedDigest;
       });
 
+      // Forward-only cleanup AFTER the durable commit: purge the retained
+      // inner backup unless the caller asked to preserve it. A purge
+      // failure cannot fail the deploy — the journal stays on disk for
+      // inspection and the backup path is handed back to the caller.
+      let cleanupComplete = true;
+      if (!options.preserveBackup && deployResult.backupDir) {
+        try {
+          await fs.promises.rm(deployResult.backupDir, { recursive: true, force: true });
+          await fsyncDir(pluginsDir);
+        } catch (purgeErr) {
+          cleanupComplete = false;
+          console.warn(
+            `WARNING: Post-commit backup purge failed for ${pluginSlug} at ${deployResult.backupDir}: ${purgeErr.message}`
+          );
+        }
+      }
+
       if (!options.preserveBackup) {
         await txManager.update(async (state) => {
-          state.publication.backupsPurged = true;
+          state.publication.backupsPurged = cleanupComplete;
           state.phase = "cleanup_complete";
         });
       }
 
       txManager.terminate();
-      if (!options.preserveBackup && fs.existsSync(journalFile)) {
+      if (!options.preserveBackup && cleanupComplete && fs.existsSync(journalFile)) {
         await fs.promises.rm(journalFile, { force: true });
       }
 
       return {
         success: true,
         deployedTargetDir: deployResult.deployedTargetDir,
-        backupDir: deployResult.backupDir,
+        backupDir: options.preserveBackup || !cleanupComplete ? deployResult.backupDir : null,
         txId,
         receiptFile,
+        zipSha256,
+        manifestDigest: candidateManifestDigest,
+        buildId: deployResult.buildId || candidateBuildId,
+        runtimeVerification: deployResult.runtimeVerification || null,
       };
     } catch (deployErr) {
+      // P1-02: a failure after the inner swap but before the durable commit
+      // restores the predecessor NOW — the retained backup exists for
+      // exactly this window. Disk restore is followed by a fresh-context
+      // serving-runtime probe of the predecessor when web mode is active;
+      // disk-only restoration is recorded as recovery-needed, never as
+      // proven recovery. Journal transitions rolling_back -> rolled_back
+      // make the next startup recovery a no-op instead of a rediscovery.
+      let runtimeRecovery = deployErr.runtimeRecovery || null;
+      try {
+        const topPhase = typeof txManager.getSnapshot === "function" ? txManager.getSnapshot()?.phase : null;
+        if (topPhase !== "committed" && topPhase !== "cleanup_complete") {
+          const backupPath = path.join(pluginsDir, backupToken);
+          const targetNow = deployResult?.deployedTargetDir || targetDir;
+          const backupExistsNow = fs.existsSync(backupPath);
+          const targetExistsNow = fs.existsSync(targetNow);
+          let targetManifestDigest = null;
+          if (targetExistsNow) {
+            try {
+              const targetReport = await verifyArtifactManifest({ rootDir: targetNow, consumer: pluginSlug });
+              targetManifestDigest = targetReport.manifestDigest || null;
+            } catch {}
+          }
+          const candidateOnDisk = targetManifestDigest !== null && targetManifestDigest === candidateManifestDigest;
+          let previousBuildId = backupExistsNow ? readEmbeddedBuildIdFromDir(backupPath) : null;
+
+          const markRollingBack = () =>
+            txManager.update(async (state) => {
+              state.phase = "rolling_back";
+              if (state.targets?.[0]) state.targets[0].phase = "rolling_back";
+              state.error = { message: deployErr.message, phase: "rolling_back" };
+            });
+
+          let restoredStatus = null;
+          if (backupExistsNow) {
+            previousBuildId = previousBuildId || readEmbeddedBuildIdFromDir(backupPath);
+            await markRollingBack();
+            if (targetExistsNow) {
+              await fs.promises.rm(targetNow, { recursive: true, force: true });
+            }
+            await fs.promises.rename(backupPath, targetNow);
+            await fsyncDir(pluginsDir);
+            restoredStatus = "restored";
+          } else if (candidateOnDisk && !preExisting) {
+            // First install, post-swap/pre-commit failure: there is no
+            // predecessor to restore, so the candidate must come back off
+            // disk now instead of serving rejected bytes (G5).
+            await markRollingBack();
+            await fs.promises.rm(targetNow, { recursive: true, force: true });
+            await fsyncDir(pluginsDir);
+            restoredStatus = "removed-first-install";
+          } else if (candidateOnDisk) {
+            runtimeRecovery = {
+              status: "recovery-needed",
+              previousBuildId: null,
+              error: "candidate bytes on disk without a retained backup; journal recovery required",
+            };
+          } else if (!preExisting && !targetExistsNow) {
+            await markRollingBack();
+            restoredStatus = "removed-first-install";
+          } else if (preExisting && targetExistsNow) {
+            // Inner rollback already restored the predecessor (backup
+            // consumed) or the swap never happened; predecessor untouched.
+            previousBuildId = previousBuildId || readEmbeddedBuildIdFromDir(targetNow);
+            await markRollingBack();
+            restoredStatus = "restored";
+          }
+
+          if (restoredStatus) {
+            let recoveryStatus = restoredStatus === "removed-first-install" ? "no-predecessor" : "restored";
+            let recoveryBuildId = null;
+            let recoveryError = null;
+            if (
+              runtimeConfig.mode === "web" &&
+              restoredStatus === "restored" &&
+              typeof options.runtimeProbe === "function"
+            ) {
+              const recoveryController = new AbortController();
+              const recoveryTimer = setTimeout(() => recoveryController.abort(), runtimeConfig.timeoutMs);
+              try {
+                const recoveryEvidence = await verifyDeployedRuntime({
+                  expectedBuildId: previousBuildId,
+                  consumer: pluginSlug,
+                  refresh: typeof options.runtimeRefresh === "function" ? options.runtimeRefresh : null,
+                  probe: options.runtimeProbe,
+                  scope: runtimeConfig.scope,
+                  mode: "web",
+                  timeoutMs: runtimeConfig.timeoutMs,
+                  signal: recoveryController.signal,
+                });
+                recoveryBuildId = recoveryEvidence.buildId;
+                recoveryStatus = previousBuildId ? "recovered-verified" : "recovered-unverified";
+              } catch (recoveryProbeErr) {
+                recoveryStatus = "recovery-needed";
+                recoveryError = recoveryProbeErr.message;
+              } finally {
+                clearTimeout(recoveryTimer);
+              }
+            }
+            // Revert a published receipt BEFORE marking the journal
+            // rolled_back, so disk, receipt, and journal agree on the
+            // predecessor state (G5). Startup recovery only reverts
+            // receipts for uncommitted phases; once rolled_back is
+            // recorded it trusts this in-process revert.
+            if (receiptPublished) {
+              try {
+                if (receiptPreBytes) {
+                  await writeAtomicCacheFile(receiptFileForRevert, JSON.parse(receiptPreBytes.toString("utf8")));
+                } else {
+                  await fs.promises.rm(receiptFileForRevert, { force: true });
+                }
+                await fsyncDir(receiptsDir);
+                receiptPublished = false;
+              } catch (revertErr) {
+                console.warn(`WARNING: Failed to revert deploy receipt for ${pluginSlug}: ${revertErr.message}`);
+              }
+            }
+            await txManager
+              .update(async (state) => {
+                state.phase = "rolled_back";
+                state.error = { message: deployErr.message, phase: "rolling_back", runtimeRecovery: recoveryStatus };
+              })
+              .catch(() => {});
+            runtimeRecovery = {
+              status: recoveryStatus,
+              previousBuildId,
+              buildId: recoveryBuildId,
+              ...(recoveryError ? { error: recoveryError } : {}),
+            };
+          }
+        }
+      } catch {
+        // Journal startup recovery remains the fallback; never mask the
+        // original deploy error with a recovery-bookkeeping failure.
+      }
+
+      if (runtimeRecovery && !deployErr.runtimeRecovery) {
+        deployErr.runtimeRecovery = runtimeRecovery;
+      }
       await txManager.update(async (state) => {
         state.error = {
           message: deployErr.message,
           phase: state.phase,
+          runtimeRecovery: runtimeRecovery?.status || null,
         };
       }).catch(() => {});
       txManager.terminate();
@@ -2908,6 +3485,30 @@ async function main(options = {}) {
     minifyAssets: parsed.minifyAssets,
     skipZip: parsed.skipZip,
     targetPhp: parsed.targetPhp,
+    phpBin: parsed.phpBin,
+    enforceTargetPhp: parsed.enforceTargetPhp,
+    frameworkFlatten: parsed.frameworkFlatten,
+    frameworkStrip: parsed.frameworkStrip,
+    frameworkMangle: parsed.frameworkMangle,
+    stripComments: parsed.stripComments,
+    // G1: pipeline CLI constructs the serving-runtime adapters so web
+    // verification is reachable from the central CLI, not only
+    // programmatically. Parse-time validation already guarantees a
+    // health URL exists whenever web proof is required/selected.
+    runtimeProbe: options.runtimeProbe || (parsed.healthUrl
+      ? createHttpRuntimeProbe({
+          healthUrl: parsed.healthUrl,
+          healthToken: parsed.healthToken || undefined,
+          timeoutMs: parsed.healthTimeoutMs || 5000,
+        })
+      : undefined),
+    runtimeRefresh: options.runtimeRefresh || (parsed.runtimeRefreshCmd
+      ? createCommandRuntimeRefresh(parsed.runtimeRefreshCmd)
+      : undefined),
+    runtimeVerificationMode: options.runtimeVerificationMode || parsed.runtimeMode || undefined,
+    runtimeProbeTimeoutMs: options.runtimeProbeTimeoutMs || parsed.healthTimeoutMs || undefined,
+    requireRuntimeVerification: options.requireRuntimeVerification ?? parsed.requireRuntimeVerification,
+    runtimeScope: options.runtimeScope || parsed.runtimeScope || undefined,
   });
 
   let rebuiltCount = 0;

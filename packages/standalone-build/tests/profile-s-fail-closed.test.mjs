@@ -8,6 +8,7 @@ import { parseAssembleCli } from "../assemble-profile-s-candidate.mjs";
 import { parsePipelineArgs } from "../build-all-standalone-plugins.mjs";
 import {
   assertEligibilityAllowsObfuscation,
+  assertProfileSScopingProvable,
   assertSymbolMapHasNoCollisions,
   assertZipHasNoSecretIntermediates,
   collectFirstPartyPhpFiles,
@@ -759,14 +760,22 @@ test("validateBuildPlan rejects forged or mismatched fingerprints (V3-14)", () =
   );
 });
 
-test("computePlanFingerprint is sensitive to all preservation policy fields (V3-14, V3-15)", () => {
-  const plan1 = createBuildPlan({ consumer: "demo", frozenMethods: ["foo"] });
-  const plan2 = createBuildPlan({ consumer: "demo", frozenMethods: ["bar"] });
-  assert.notEqual(plan1.artifactIdentity.fingerprint, plan2.artifactIdentity.fingerprint);
-
-  const plan3 = createBuildPlan({ consumer: "demo", frozenVars: ["$v1"] });
-  const plan4 = createBuildPlan({ consumer: "demo", frozenVars: ["$v2"] });
-  assert.notEqual(plan3.artifactIdentity.fingerprint, plan4.artifactIdentity.fingerprint);
+test("preservation lists are rejected fail-closed until the pass implements transport (P1-03 supersedes V3-14/V3-15 sensitivity)", () => {
+  // Previously these lists were fingerprinted but never reached the
+  // transformer, so two plans could differ on paper while emitting
+  // identical bytes. The contract now rejects any nonempty list with a
+  // field-specific diagnostic (covered exhaustively in
+  // build-plan-contract.test.mjs); empty lists remain valid.
+  assert.throws(
+    () => createBuildPlan({ consumer: "demo", frozenMethods: ["foo"] }),
+    /frozenMethods/,
+  );
+  assert.throws(
+    () => createBuildPlan({ consumer: "demo", frozenVars: ["$v1"] }),
+    /frozenVars/,
+  );
+  const empty = createBuildPlan({ consumer: "demo", frozenMethods: [], frozenVars: [] });
+  assert.equal(empty.preservationPolicy.frozenMethods.length, 0);
 });
 
 test("V3-13: BuildPlan separates legacy Profile S asset minification from independent obfuscation", () => {
@@ -826,4 +835,114 @@ test("Go transformer provenance is always explicit and verifiable when present",
   assert.doesNotThrow(() =>
     assertTransformerProvenanceDeclared({ toolchain: null, capabilities: { obfuscate: false }, consumer: "x" })
   );
+});
+
+test("P2-01: empty Strauss configuration is untouched by the Profile S scoping gate", async () => {
+  const result = await assertProfileSScopingProvable({
+    composerModel: { extra: { strauss: { packages: [] } } },
+    sourceDir: "/nonexistent",
+  });
+  assert.deepEqual(result, { checked: false, packages: [] });
+  const absent = await assertProfileSScopingProvable({ composerModel: {}, sourceDir: "/nonexistent" });
+  assert.equal(absent.checked, false);
+});
+
+test("P2-01: configured Strauss packages without prefixed input fail before publication", async () => {
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), "strauss-unproven-"));
+  try {
+    await assert.rejects(
+      assertProfileSScopingProvable({
+        composerModel: {
+          extra: {
+            strauss: {
+              target_directory: "vendor-prefixed",
+              namespace_prefix: "WpdevVendor",
+              packages: ["acme/widget"],
+            },
+          },
+        },
+        sourceDir: tmpDir,
+      }),
+      /Profile S cannot prove Strauss scoping.*acme\/widget.*Profile A/s,
+    );
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+  }
+});
+
+test("P2-01: already-prefixed input passes identity + fresh-process autoload proof", async () => {
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), "strauss-prefixed-"));
+  try {
+    const write = async (rel, content) => {
+      const full = path.join(tmpDir, rel);
+      await mkdir(path.dirname(full), { recursive: true });
+      await writeFile(full, content, "utf8");
+    };
+    await write(
+      "vendor/composer/installed.json",
+      JSON.stringify({
+        packages: [
+          {
+            name: "acme/widget",
+            autoload: { "psr-4": { "Acme\\Widget\\": ["src/"] } },
+          },
+        ],
+      }),
+    );
+    await write("vendor/acme/widget/src/Widget.php", "<?php\nnamespace Acme\\Widget;\nclass Widget {}\n");
+    await write(
+      "vendor-prefixed/acme/widget/src/Widget.php",
+      "<?php\nnamespace WpdevVendor\\Acme\\Widget;\nclass Widget {}\n",
+    );
+    await write(
+      "vendor-prefixed/autoload.php",
+      "<?php\nspl_autoload_register(function ($class) {\n  if ($class === 'WpdevVendor\\\\Acme\\\\Widget\\\\Widget') { require __DIR__ . '/acme/widget/src/Widget.php'; }\n});\n",
+    );
+    const result = await assertProfileSScopingProvable({
+      composerModel: {
+        extra: {
+          strauss: {
+            target_directory: "vendor-prefixed",
+            namespace_prefix: "WpdevVendor",
+            packages: ["acme/widget"],
+          },
+        },
+      },
+      sourceDir: tmpDir,
+    });
+    assert.equal(result.checked, true);
+    assert.deepEqual(result.probedSymbols, ["WpdevVendor\\Acme\\Widget\\Widget"]);
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+  }
+});
+
+test("P2-01: configured package missing from installed.json fails identity proof", async () => {
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), "strauss-identity-"));
+  try {
+    const write = async (rel, content) => {
+      const full = path.join(tmpDir, rel);
+      await mkdir(path.dirname(full), { recursive: true });
+      await writeFile(full, content, "utf8");
+    };
+    await write("vendor/composer/installed.json", JSON.stringify({ packages: [] }));
+    await write("vendor-prefixed/autoload.php", "<?php\n");
+    await assert.rejects(
+      assertProfileSScopingProvable({
+        composerModel: {
+          extra: {
+            strauss: {
+              target_directory: "vendor-prefixed",
+              namespace_prefix: "WpdevVendor",
+              packages: ["acme/widget"],
+            },
+          },
+        },
+        sourceDir: tmpDir,
+      }),
+      /not present in vendor\/composer\/installed\.json/,
+    );
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+  }
 });

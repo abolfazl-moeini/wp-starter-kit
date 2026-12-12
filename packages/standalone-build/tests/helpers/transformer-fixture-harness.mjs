@@ -601,5 +601,73 @@ export const V3_DIFFERENTIAL_FIXTURES = [
     expectedExit: 0,
     expectedStdout: "ok",
   },
+  // Historical regression (bd736a9): a class-constant fetch whose receiver
+  // lives in a flattened namespace while the referencing namespace is
+  // retained must rewrite to the fully-qualified mangled target. Pinned in
+  // harness parity form (production --dump-map + --batch) per P2-02.
+  {
+    case: "const_fetch_retained_namespace",
+    flatten: 1,
+    mangle: 1,
+    stripComments: 1,
+    files: {
+      "src/Service/AttachmentService.php":
+        "<?php\nnamespace Acme\\Service;\nfinal class AttachmentService {\n    public const DOWNLOAD_ACTION = 'attachment_download';\n}\n",
+      "src/Admin/Handler.php":
+        "<?php\nnamespace Acme\\Admin;\nuse Acme\\Service\\AttachmentService;\nfinal class Handler {\n    public const ACTION = AttachmentService::DOWNLOAD_ACTION;\n    public static function action() {\n        return AttachmentService::DOWNLOAD_ACTION;\n    }\n    public static function selfAction() {\n        return self::ACTION;\n    }\n}\n",
+      "src/Admin/Registrar.php":
+        "<?php\nnamespace Acme\\Admin;\nfinal class Registrar {\n    public static function id() {\n        return __METHOD__;\n    }\n}\n",
+      "main.php":
+        "<?php\nrequire __DIR__ . '/src/Service/AttachmentService.php';\nrequire __DIR__ . '/src/Admin/Handler.php';\nrequire __DIR__ . '/src/Admin/Registrar.php';\necho \\Acme\\Admin\\Handler::ACTION . '|' . \\Acme\\Admin\\Handler::action() . '|' . \\Acme\\Admin\\Handler::selfAction() . '|' . \\Acme\\Admin\\Registrar::id();\n",
+    },
+    expectedExit: 0,
+    expectedStdout: "attachment_download|attachment_download|attachment_download|Acme\\Admin\\Registrar::id",
+  },
+  {
+    case: "const_fetch_retained_namespace_no_flatten",
+    flatten: 0,
+    mangle: 1,
+    stripComments: 1,
+    files: {
+      "src/Service/AttachmentService.php":
+        "<?php\nnamespace Acme\\Service;\nfinal class AttachmentService {\n    public const DOWNLOAD_ACTION = 'attachment_download';\n}\n",
+      "src/Admin/Handler.php":
+        "<?php\nnamespace Acme\\Admin;\nuse Acme\\Service\\AttachmentService;\nfinal class Handler {\n    public const ACTION = AttachmentService::DOWNLOAD_ACTION;\n    public static function action() {\n        return AttachmentService::DOWNLOAD_ACTION;\n    }\n    public static function selfAction() {\n        return self::ACTION;\n    }\n}\n",
+      "src/Admin/Registrar.php":
+        "<?php\nnamespace Acme\\Admin;\nfinal class Registrar {\n    public static function id() {\n        return __METHOD__;\n    }\n}\n",
+      "main.php":
+        "<?php\nrequire __DIR__ . '/src/Service/AttachmentService.php';\nrequire __DIR__ . '/src/Admin/Handler.php';\nrequire __DIR__ . '/src/Admin/Registrar.php';\necho \\Acme\\Admin\\Handler::ACTION . '|' . \\Acme\\Admin\\Handler::action() . '|' . \\Acme\\Admin\\Handler::selfAction() . '|' . \\Acme\\Admin\\Registrar::id();\n",
+    },
+    expectedExit: 0,
+    expectedStdout: "attachment_download|attachment_download|attachment_download|Acme\\Admin\\Registrar::id",
+  },
+  // Historical regressions (3b138c6 / f71b800 / a5c22f2): function parameter
+  // renaming must stay consistent between declaration header and every body
+  // use, including closure captures, shadowed inner parameters, arrow
+  // functions, and reference parameters.
+  {
+    case: "param_header_body_consistency",
+    flatten: 1,
+    mangle: 1,
+    stripComments: 1,
+    files: {
+      "main.php":
+        "<?php\nfunction compute($amount, $factor = 3) {\n    $closure = function ($x) use ($amount) { return $amount + $x; };\n    $amount = $amount * $factor;\n    return $closure(1) + $amount;\n}\nfunction shadow($value) {\n    $fn = function ($value) { return $value * 2; };\n    return $fn(10) + $value;\n}\nfunction bump(&$counter) {\n    $counter++;\n    $arrow = fn ($counter) => $counter + 100;\n    return $arrow(1);\n}\n$n = 5;\n$r = bump($n);\necho compute(7), '|', shadow(5), '|', compute(7, 2), '|', $n, '|', $r;\n",
+    },
+    expectedExit: 0,
+    expectedStdout: "29|25|22|6|101",
+  },
+  {
+    case: "param_header_body_consistency_no_flatten",
+    flatten: 0,
+    mangle: 1,
+    stripComments: 1,
+    files: {
+      "main.php":
+        "<?php\nfunction compute($amount, $factor = 3) {\n    $closure = function ($x) use ($amount) { return $amount + $x; };\n    $amount = $amount * $factor;\n    return $closure(1) + $amount;\n}\nfunction shadow($value) {\n    $fn = function ($value) { return $value * 2; };\n    return $fn(10) + $value;\n}\nfunction bump(&$counter) {\n    $counter++;\n    $arrow = fn ($counter) => $counter + 100;\n    return $arrow(1);\n}\n$n = 5;\n$r = bump($n);\necho compute(7), '|', shadow(5), '|', compute(7, 2), '|', $n, '|', $r;\n",
+    },
+    expectedExit: 0,
+    expectedStdout: "29|25|22|6|101",
+  },
 ];
 

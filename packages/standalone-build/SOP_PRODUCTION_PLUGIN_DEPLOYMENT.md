@@ -69,6 +69,7 @@ in .../vendor/composer/autoload_real.php on line 41
 
 1. یک درخواست به `/wp-admin/` بزنید. اگر Fatal نبود ادامه دهید.
 2. اگر کنترل‌پنل «Restart PHP» یا `opcache_reset()` دارد، کش بایت‌کد را بازنشانی کنید. OPcache علت **این** پیام `Failed opening` نیست، ولی کلاس‌های قدیمی را در حافظه نگه می‌دارد.
+3. **اثبات هویت بایت‌کد اجراشونده (الزامی):** پس از ریست، هویت بیلد اجراشونده را از خود کد در حال اجرا بخوانید، نه از دیسک. هر آرتیفکت فایل `build-identity.php` دارد؛ درخواست مستقیم به آن (با کوئری `?wpdev_build_identity=1`) شناسهٔ بیلد (`build_id`) را از PHP در حال اجرا برمی‌گرداند. این شناسه باید با بیلد تأییدشدهٔ همان انتشار یکی باشد؛ در غیر این صورت، پول وب هنوز بایت‌کد قدیمی را اجرا می‌کند و انتشار را موفق تلقی نکنید (حادثهٔ DRM دقیقاً همین بود: دیسک درست، اجرا کهنه).
 
 ### مرحله ۶: پاک‌سازی
 
@@ -106,8 +107,10 @@ node build-standalone.mjs --targets=<consumer-slug> --obfuscate --force --deploy
 4. preflight fail-closed: بوت‌استرپ غیرخالی، `functions-closure.php` برای مصرف‌کننده‌های فریم‌ورک، و هر هدف `autoload.files` با `php -l`.
 5. دو `rename` + `fsync` روی پوشهٔ والد `plugins/`.
 6. اگر verify بعد از سوئیچ شکست بخورد، backup برگردانده می‌شود.
-7. پیش از حذف backup، چک سلامت معتبر از وب رانتایم (`--health-url`) انجام می‌شود.
-8. `opcache_reset()` در CLI در حد best-effort برای CLI SAPI است و جایگزین Restart PHP در FPM/lsphp وب نیست.
+7. **اثبات رانتایم وب پیش از commit:** ترتیب اجباری اکنون چنین است: preflight و backup → نصب و تأیید digest روی دیسک → refresh پول وب با آداپتور متعلق به اپراتور (`--runtime-refresh-cmd`، مثلاً reload سرویس FPM یا restart کانتینر؛ هرگز از داخل هندلر HTTP عمومی) → probe هویت بیلد از کد در حال اجرا (`--health-url`؛ پاسخ JSON باید `build_id` همان بیلد تأییدشده را بدهد) → ثبت receipt و commit ژورنال → حذف backup. پاسخ HTTP 200 به‌تنهایی پذیرفته نیست: بایت‌کد کهنهٔ OPcache روی همان مسیر، 200 سالم اما با هویت بیلد قبلی برمی‌گرداند و باید rollback شود.
+8. `opcache_reset()` در CLI حذف شده است: کش CLI SAPI به پول وب ربطی ندارد و اثبات محسوب نمی‌شود. refresh واقعی فقط با آداپتور اپراتور (بند ۷) انجام می‌شود.
+
+حالت‌های شواهد رانتایم در receipt با فیلد `runtimeVerification` ثبت می‌شود: `verified` (هویت از کد در حال اجرا تأیید شد)، `filesystem-only` (فقط دیسک ثابت شد؛ برای تحویل پروداکشن وب کافی نیست)، یا نبود فیلد (رسی legacy). برای انتشار وب پروداکشن از `--require-runtime-verification` استفاده کنید؛ بدون `--health-url` خطای fail-closed می‌گیرید. در rollback نیز پس از برگرداندن دیسک، refresh+probe روی بیلد قبلی با کانتکست تازه اجرا می‌شود؛ اگر اثبات وب در دسترس نباشد وضعیت `recovery-needed` ثبت می‌شود و نباید rollback را «کامل» تلقی کرد.
 
 ---
 
@@ -133,17 +136,29 @@ node build-standalone.mjs --targets=<consumer-slug> --obfuscate --force --deploy
 
 ---
 
-## ۵. چک سلامت معتبر وب (Web Runtime Health Check) پیش از حذف Backup
+## ۵. اثبات هویت رانتایم وب (Web Runtime Identity Proof) پیش از Commit و حذف Backup
 
-پیش از اینکه دایرکتوری backup نسخهٔ قبلی حذف شود (`purgeBackup`):
+چک سلامت قدیمی («HTTP 200 و نبود Fatal») کافی نیست و دیگر معیار پذیرش نیست. معیار اکنون **هویت بیلد اجراشونده** است:
 
-1. **الزام اعتبارسنجی وب:** یک درخواست معتبر به آدرس مشخص وب رانتایم ارسال شود (`--health-url`).
-2. **ناکافی بودن HTTP 200 ساده:**
-   - پاسخ صرفاً به خاطر کد وضعیت ۲۰۰ پذیرفته نمی‌شود، زیرا ممکن است صفحهٔ لاگین وردپرس (`wp-login.php`)، صفحهٔ کش‌شدهٔ لبه (Edge Cache / CDN)، یا خطای صفحه سفید بدون هدر ۵۰۰ باشد.
-   - محتوای بازگشتی نباید حاوی پیام‌های خطای وردپرس (`Fatal error`, `There has been a critical error on this website`) باشد.
-   - در صورت استفاده از هدر اختصاصی سلامت (`X-WPDev-Health-Token`)، وجود توکن تأیید شود.
-3. **شکست چک سلامت و Rollback:**
-   - در صورت عدم موفقیت چک سلامت وب، سیستم باید فوراً fail-closed کرده، به backup قبلی بازگردد (Rollback)، و backup را به هیچ عنوان پاک نکند.
+1. **نقطهٔ probe:** هر آرتیفکت فایل `build-identity.php` دارد. درخواست به آن با `?wpdev_build_identity=1` فقط وقتی مسیر درخواست خودِ فایل باشد، JSON برمی‌گرداند: `{"build_id": "...", "consumer": "...", "profile": "...", "ready": true}`. این پاسخ از کد PHP در حال اجرا تولید می‌شود، نه از خواندن مانیفست روی دیسک.
+2. **پذیرش:** `build_id` پاسخ باید دقیقاً برابر هویت بیلد تأییدشده (از مانیفست آرتیفکت) باشد. بایت‌کد کهنهٔ OPcache هویت بیلد قبلی را برمی‌گرداند و fail-closed می‌شود — حتی اگر HTTP 200 سالم باشد. پاسخ‌های redirect به لاگین، بدنهٔ HTML، یا پیام Fatal نیز رد می‌شوند.
+3. **توکن جدا از هویت است:** هدر `X-WPDev-Health-Token` فقط احراز هویت ترنسپورت probe است؛ قبولی هرگز از روی echo توکن صادر نمی‌شود. اعتبارسنجی credential با اثبات هویت کاندید قاطی نمی‌شود.
+4. **ترتیب با refresh:** ابتدا آداپتور refresh اپراتور (`--runtime-refresh-cmd`) پول وب را reload می‌کند، سپس probe اجرا می‌شود. refresh داخل هندلر HTTP عمومی ممنوع است.
+5. **شکست و Rollback:** refresh ناموفق، timeout پروب، یا mismatch هویت یعنی rollback فوری به backup و نگه‌داشتن backup تا اثبات رانتایم نسخهٔ قبلی؛ backup پیش از commit پایدار و اثبات وب هرگز حذف نمی‌شود.
+6. **حالت filesystem-only:** اگر `--health-url` پیکربندی نشده باشد، شواهد دیسک با وضعیت `filesystem-only` ثبت می‌شود و **برای تحویل وب پروداکشن کافی نیست**. انتشار وب پروداکشن باید با `--require-runtime-verification` انجام شود تا پیکربندی ناقص در همان ابتدا fail-closed شود.
+
+نمونهٔ فراخوانی مستقیم:
+
+```bash
+node <path-to-engine>/packages/standalone-build/deploy-standalone-plugin.mjs \
+  /path/to/<consumer-slug>-profile-s.zip <consumer-slug> \
+  --plugins-dir=/path/to/wp-content/plugins \
+  --health-url=https://<site>/wp-content/plugins/<consumer-slug>/build-identity.php?wpdev_build_identity=1 \
+  --runtime-refresh-cmd='systemctl reload php-fpm' \
+  --require-runtime-verification
+```
+
+نکتهٔ scope: شواهد receipt فقط پول/اندپوینتی را ثابت می‌کند که probe واقعاً به آن رسیده است (`runtimeVerification.scope`). با چند پول یا replica، برای هر scope باید اثبات جداگانه داشته باشید.
 
 ---
 
@@ -230,3 +245,21 @@ node packages/standalone-build/verify-release-artifact.mjs <zip-or-dir> \
 - `--allow-unmanifested` فقط برای ممیزی آرتیفکت‌های legacy (بدون manifest) —
   بقیهٔ چک‌ها همچنان برقرارند.
 - `--skip-verify` روی deploy فقط با مسئولیت کامل و با ثبت در تیکت انجام شود.
+
+---
+
+## ۸. شواهد انتشار و نگهداری آرتیفکت بر اساس Digest
+
+نام فایل‌های راحت (`<slug>.zip`، `<slug>-profile-s.zip`) فقط alias هستند و هیچ تضمین پروفایل یا rollback با خود حمل نمی‌کنند. هویت واقعی آرتیفکت، digest آن است:
+
+1. **مانیفست آرتیفکت** (`artifact-manifest.json` داخل ZIP) اکنون tuple مؤثر قابلیت‌ها (`capabilities`)، `planFingerprint`، `capabilityTag`، هدف PHP واقعی (`phpTarget`) و شواهد toolchain شامل `kitRevision`/`kitDirty` و `targetEvidence` (نسخهٔ مفسر حل‌شده و حالت `exact-target`/`host-only`) را ثبت می‌کند. آرتیفکت‌های قدیمی بدون این فیلدها با مسیر اعتبارسنجی legacy خوانده می‌شوند و «تأییدنشده» محسوب می‌شوند، نه اثبات‌شده.
+2. **رسی دیپلوی** فیلدهای `planFingerprint` و `predecessorZipSha256` (digest آرتیفکت قبلی که این انتشار جایگزین کرده) را ثبت می‌کند. دریل rollback باید predecessor را با digest تأیید کند؛ اگر بایت‌های آن digest در دسترس نیست، rollback یک گلوگاه واقعی است و باید پیش از انتشار حل شود.
+3. **نگهداری:** بایت‌های تأییدشده هنگام commit در `dist/releases/<sha256>.zip` به‌صورت immutable نگه داشته می‌شوند تا مرجع rollback همیشه بر اساس digest قابل بازیابی باشد.
+4. **Mirror:** همگام‌سازی با deploy-artifacts فقط برای digest های commit‌شده انجام می‌شود. mismatchها در `dist/.mirror-mismatches.json` به‌صورت پایدار ثبت می‌شوند (کار تحویلِ قابل تلاش مجدد)، نه فقط در لاگ ترمینال.
+
+---
+
+## ۹. سابقهٔ اصلاحات شناخته‌شده (عدم تکرار)
+
+- نشت کشف launcher و تست flaky مربوط به timing در سوابق انتشار ثبت شده‌اند؛ اصلاح تکراری برای آن‌ها انجام ندهید مگر رگرسیون جدیدی با شاهد تازه دیده شود.
+- تاریخچهٔ حملات transform (Tickets/DRM) در اسناد postmortem مربوطه است؛ این SOP فقط قرارداد جاری را بیان می‌کند.

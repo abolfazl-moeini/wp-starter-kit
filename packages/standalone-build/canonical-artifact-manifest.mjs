@@ -20,6 +20,8 @@ import path from "node:path";
 import { promisify } from "node:util";
 import zlib from "node:zlib";
 
+import { deriveCapabilityTag, deriveResolvedProfile } from "./build-plan.mjs";
+
 const execFileAsync = promisify(execFile);
 
 export function canonicalSourceDate(epoch = process.env.SOURCE_DATE_EPOCH) {
@@ -318,18 +320,61 @@ export function validateArtifactManifestObject(manifest, { consumer = null } = {
   if (typeof manifest.manifestDigest !== "string" || !/^[a-f0-9]{64}$/.test(manifest.manifestDigest)) {
     blockers.push("Manifest manifestDigest must be a lowercase SHA-256 digest");
   }
-  if (manifest.resolvedProfile !== undefined && manifest.resolvedProfile !== "s" && manifest.resolvedProfile !== "clean" && manifest.resolvedProfile !== "standalone-spaghetti") {
-    blockers.push("Manifest resolvedProfile must be 's', 'clean', or 'standalone-spaghetti' when present");
-  }
   if (manifest.obfuscate !== undefined && typeof manifest.obfuscate !== "boolean") {
     blockers.push("Manifest obfuscate must be a boolean when present");
   }
   if (manifest.dynamicEdges !== undefined && !Array.isArray(manifest.dynamicEdges)) {
     blockers.push("Manifest dynamicEdges must be an array when present");
   }
-  if (manifest.obfuscate !== undefined && manifest.resolvedProfile !== undefined) {
-    if ((manifest.obfuscate && manifest.resolvedProfile !== "s") || (!manifest.obfuscate && manifest.resolvedProfile !== "clean" && manifest.resolvedProfile !== "standalone-spaghetti")) {
-      blockers.push("Manifest obfuscate flag is inconsistent with resolvedProfile");
+  if (manifest.planFingerprint !== undefined && !/^[a-f0-9]{64}$/.test(String(manifest.planFingerprint))) {
+    blockers.push("Manifest planFingerprint must be a lowercase SHA-256 digest when present");
+  }
+  if (manifest.capabilityTag !== undefined && (typeof manifest.capabilityTag !== "string" || manifest.capabilityTag.length === 0)) {
+    blockers.push("Manifest capabilityTag must be a non-empty string when present");
+  }
+  if (manifest.capabilities !== undefined) {
+    // Versioned tuple contract (P1-03): new manifests bind the effective
+    // capability tuple + plan fingerprint. Consistency is checked against
+    // the tuple itself via the single shared derivation helpers, so every
+    // tuple the planner accepts produces a self-consistent manifest.
+    const caps = manifest.capabilities;
+    if (!caps || typeof caps !== "object" || Array.isArray(caps)) {
+      blockers.push("Manifest capabilities must be an object when present");
+    } else {
+      for (const flag of ["inlineFramework", "spaghetti", "obfuscate"]) {
+        if (typeof caps[flag] !== "boolean") {
+          blockers.push(`Manifest capabilities.${flag} must be a boolean`);
+        }
+      }
+      for (const flag of ["frameworkFlatten", "frameworkStrip", "frameworkMangle", "stripComments"]) {
+        if (caps[flag] !== undefined && typeof caps[flag] !== "boolean") {
+          blockers.push(`Manifest capabilities.${flag} must be a boolean when present`);
+        }
+      }
+      if (typeof caps.obfuscate === "boolean" && manifest.obfuscate !== undefined && manifest.obfuscate !== caps.obfuscate) {
+        blockers.push("Manifest obfuscate flag is inconsistent with capabilities");
+      }
+      if (typeof caps.spaghetti === "boolean" && manifest.spaghetti !== undefined && manifest.spaghetti !== caps.spaghetti) {
+        blockers.push("Manifest spaghetti flag is inconsistent with capabilities");
+      }
+      if (manifest.resolvedProfile !== undefined && manifest.resolvedProfile !== deriveResolvedProfile(caps)) {
+        blockers.push("Manifest resolvedProfile is inconsistent with capabilities");
+      }
+      if (manifest.capabilityTag !== undefined && manifest.capabilityTag !== deriveCapabilityTag(caps)) {
+        blockers.push("Manifest capabilityTag is inconsistent with capabilities");
+      }
+    }
+  } else {
+    // Legacy artifacts (no capability tuple recorded): keep the historical
+    // whitelist + consistency rules exactly, so pre-contract ZIPs validate
+    // as before and missing fields are recorded as unverified.
+    if (manifest.resolvedProfile !== undefined && manifest.resolvedProfile !== "s" && manifest.resolvedProfile !== "clean" && manifest.resolvedProfile !== "standalone-spaghetti") {
+      blockers.push("Manifest resolvedProfile must be 's', 'clean', or 'standalone-spaghetti' when present");
+    }
+    if (manifest.obfuscate !== undefined && manifest.resolvedProfile !== undefined) {
+      if ((manifest.obfuscate && manifest.resolvedProfile !== "s") || (!manifest.obfuscate && manifest.resolvedProfile !== "clean" && manifest.resolvedProfile !== "standalone-spaghetti")) {
+        blockers.push("Manifest obfuscate flag is inconsistent with resolvedProfile");
+      }
     }
   }
   if (manifest.transformerProvenance !== undefined) {
@@ -358,6 +403,22 @@ export function validateArtifactManifestObject(manifest, { consumer = null } = {
       for (const tool of requiredTools) {
         if (typeof manifest.toolchain[tool] !== "string" || manifest.toolchain[tool].trim().length === 0) {
           blockers.push(`Manifest toolchain must contain a non-empty string for '${tool}'`);
+        }
+      }
+      if (manifest.toolchain.targetEvidence !== undefined) {
+        const te = manifest.toolchain.targetEvidence;
+        if (!te || typeof te !== "object" || Array.isArray(te)) {
+          blockers.push("Manifest toolchain.targetEvidence must be an object when present");
+        } else {
+          if (typeof te.targetPhp !== "string" || te.targetPhp.length === 0) {
+            blockers.push("Manifest toolchain.targetEvidence.targetPhp must be a non-empty string");
+          }
+          if (te.verificationMode !== undefined && te.verificationMode !== "exact-target" && te.verificationMode !== "host-only") {
+            blockers.push("Manifest toolchain.targetEvidence.verificationMode must be 'exact-target' or 'host-only'");
+          }
+          if (te.verificationMode === "exact-target" && te.isExactTarget !== true) {
+            blockers.push("Manifest toolchain.targetEvidence claims exact-target without isExactTarget=true");
+          }
         }
       }
     }
@@ -483,6 +544,9 @@ export async function generateArtifactManifest({
   obfuscate = null,
   spaghetti = null,
   dynamicEdges = null,
+  capabilities = null,
+  planFingerprint = null,
+  capabilityTag = null,
 }) {
   const files = await collectCanonicalFiles(rootDir);
   const normalizedConsumer = consumer || path.basename(rootDir);
@@ -524,6 +588,36 @@ export async function generateArtifactManifest({
   }
   if (Array.isArray(dynamicEdges)) {
     payload.dynamicEdges = dynamicEdges;
+  }
+  // Versioned capability contract (P1-03): bind the effective tuple and the
+  // plan fingerprint into the digest-covered manifest. These were passed by
+  // the assembler long before the generator stored them; discarding them
+  // left release evidence unable to bind a ZIP to its build settings.
+  if (capabilities && typeof capabilities === "object" && !Array.isArray(capabilities)) {
+    const normalizedCaps = {};
+    for (const flag of [
+      "inlineFramework",
+      "spaghetti",
+      "obfuscate",
+      "frameworkFlatten",
+      "frameworkStrip",
+      "frameworkMangle",
+      "stripComments",
+    ]) {
+      if (capabilities[flag] !== undefined) {
+        normalizedCaps[flag] = Boolean(capabilities[flag]);
+      }
+    }
+    payload.capabilities = normalizedCaps;
+    const derivedTag = capabilityTag || deriveCapabilityTag(normalizedCaps);
+    if (derivedTag) {
+      payload.capabilityTag = derivedTag;
+    }
+  } else if (typeof capabilityTag === "string" && capabilityTag.length > 0) {
+    payload.capabilityTag = capabilityTag;
+  }
+  if (typeof planFingerprint === "string" && /^[a-f0-9]{64}$/.test(planFingerprint)) {
+    payload.planFingerprint = planFingerprint;
   }
 
   const manifestDigest = computeManifestDigest(payload);

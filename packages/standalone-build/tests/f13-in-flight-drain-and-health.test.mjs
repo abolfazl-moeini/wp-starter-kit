@@ -285,3 +285,233 @@ echo ModuleA::val();
   // Clean up
   await fs.promises.rm(tmpRoot, { recursive: true, force: true }).catch(() => {});
 });
+
+async function setupRuntimeVersionedPlugin(tmpRoot, pluginSlug) {
+  const pluginsDir = path.join(tmpRoot, "plugins");
+  const distDir = path.join(tmpRoot, "dist");
+  await fs.promises.mkdir(pluginsDir, { recursive: true });
+  await fs.promises.mkdir(distDir, { recursive: true });
+  const targetDir = path.join(pluginsDir, pluginSlug);
+  await fs.promises.mkdir(path.join(targetDir, "src/FrameworkClosure"), { recursive: true });
+  await fs.promises.writeFile(
+    path.join(targetDir, `${pluginSlug}.php`),
+    `<?php\n/* Version 1.0 */\ndefine('MY_PLUGIN_VER', '1.0');\n`,
+    "utf8"
+  );
+  await fs.promises.writeFile(path.join(targetDir, "src/FrameworkClosure/functions-closure.php"), "<?php // closure\n");
+  await fs.promises.writeFile(
+    path.join(targetDir, "build-identity.php"),
+    `<?php return ['build_id' => 'build-${pluginSlug}-v1identity', 'consumer' => '${pluginSlug}'];\n`,
+    "utf8"
+  );
+  const m1 = await generateArtifactManifest({
+    rootDir: targetDir,
+    consumer: pluginSlug,
+    profile: "Profile S",
+    buildId: `build-${pluginSlug}-v1identity`,
+  });
+  await fs.promises.writeFile(path.join(targetDir, "artifact-manifest.json"), JSON.stringify(m1, null, 2), "utf8");
+
+  const v2Dir = path.join(tmpRoot, "v2-staging", pluginSlug);
+  await fs.promises.mkdir(path.join(v2Dir, "src/FrameworkClosure"), { recursive: true });
+  await fs.promises.writeFile(
+    path.join(v2Dir, `${pluginSlug}.php`),
+    `<?php\n/* Version 2.0 */\ndefine('MY_PLUGIN_VER', '2.0');\n`,
+    "utf8"
+  );
+  await fs.promises.writeFile(path.join(v2Dir, "src/FrameworkClosure/functions-closure.php"), "<?php // closure\n");
+  await fs.promises.writeFile(
+    path.join(v2Dir, "build-identity.php"),
+    `<?php return ['build_id' => 'build-${pluginSlug}-v2identity', 'consumer' => '${pluginSlug}'];\n`,
+    "utf8"
+  );
+  const m2 = await generateArtifactManifest({
+    rootDir: v2Dir,
+    consumer: pluginSlug,
+    profile: "Profile S",
+    buildId: `build-${pluginSlug}-v2identity`,
+  });
+  await fs.promises.writeFile(path.join(v2Dir, "artifact-manifest.json"), JSON.stringify(m2, null, 2), "utf8");
+  const v2Zip = path.join(distDir, `${pluginSlug}.zip`);
+  await createCanonicalZip({ sourceRoot: v2Dir, outputZip: v2Zip, rootName: pluginSlug });
+  return { pluginsDir, distDir, targetDir, v2Zip, m1, m2 };
+}
+
+test("F13/P1-02: stale serving identity (healthy HTTP, old buildId) rolls back and proves predecessor recovery", async () => {
+  const tmpRoot = await fs.promises.mkdtemp(path.join(os.tmpdir(), "f13-runtime-identity-"));
+  try {
+    const pluginSlug = "sample-standalone-plugin";
+    const fx = await setupRuntimeVersionedPlugin(tmpRoot, pluginSlug);
+
+    let probeCalls = 0;
+    const err = await runDirectDeployTransaction({
+      zipPath: fx.v2Zip,
+      pluginSlug,
+      options: {
+        contentRoot: tmpRoot,
+        pluginsDir: fx.pluginsDir,
+        distDir: fx.distDir,
+        allowExternalConsumers: true,
+        // Serving pool keeps executing v1 bytecode: healthy, ready, wrong identity.
+        runtimeProbe: async () => {
+          probeCalls++;
+          return { buildId: fx.m1.buildId, ready: true };
+        },
+      },
+    }).catch((e) => e);
+
+    assert.match(String(err?.message), /Runtime identity mismatch/);
+    assert.ok(probeCalls >= 2, `candidate probe + recovery probe expected, got ${probeCalls}`);
+    const restored = await fs.promises.readFile(path.join(fx.targetDir, `${pluginSlug}.php`), "utf8");
+    assert.ok(restored.includes("Version 1.0"), "predecessor bytes must be restored on identity mismatch");
+    assert.equal(err.runtimeRecovery?.status, "recovered-verified");
+    assert.equal(err.runtimeRecovery?.previousBuildId, fx.m1.buildId);
+    assert.equal(err.runtimeRecovery?.buildId, fx.m1.buildId);
+  } finally {
+    await fs.promises.rm(tmpRoot, { recursive: true, force: true }).catch(() => {});
+  }
+});
+
+test("F13/P1-02: refresh failure rolls back before any probe, disk restored", async () => {
+  const tmpRoot = await fs.promises.mkdtemp(path.join(os.tmpdir(), "f13-runtime-refresh-"));
+  try {
+    const pluginSlug = "sample-standalone-plugin";
+    const fx = await setupRuntimeVersionedPlugin(tmpRoot, pluginSlug);
+
+    let probeCalls = 0;
+    const refreshErr = await runDirectDeployTransaction({
+      zipPath: fx.v2Zip,
+      pluginSlug,
+      options: {
+        contentRoot: tmpRoot,
+        pluginsDir: fx.pluginsDir,
+        distDir: fx.distDir,
+        allowExternalConsumers: true,
+        runtimeRefresh: async () => { throw new Error("pool reload refused"); },
+        runtimeProbe: async () => { probeCalls++; return { buildId: fx.m2.buildId }; },
+      },
+    }).catch((e) => e);
+    assert.match(String(refreshErr?.message), /pool reload refused/);
+    assert.equal(probeCalls, 0, "probe must never run when refresh fails (candidate or recovery)");
+    assert.equal(refreshErr.runtimeRecovery?.status, "recovery-needed");
+    const restored = await fs.promises.readFile(path.join(fx.targetDir, `${pluginSlug}.php`), "utf8");
+    assert.ok(restored.includes("Version 1.0"), "target must be restored when refresh fails");
+  } finally {
+    await fs.promises.rm(tmpRoot, { recursive: true, force: true }).catch(() => {});
+  }
+});
+
+test("F13/P1-02: required runtime verification without probe fails before any mutation", async () => {
+  const tmpRoot = await fs.promises.mkdtemp(path.join(os.tmpdir(), "f13-runtime-required-"));
+  try {
+    const pluginSlug = "sample-standalone-plugin";
+    const fx = await setupRuntimeVersionedPlugin(tmpRoot, pluginSlug);
+
+    await assert.rejects(
+      runDirectDeployTransaction({
+        zipPath: fx.v2Zip,
+        pluginSlug,
+        options: {
+          contentRoot: tmpRoot,
+          pluginsDir: fx.pluginsDir,
+          distDir: fx.distDir,
+          allowExternalConsumers: true,
+          requireRuntimeVerification: true,
+        },
+      }),
+      /cannot qualify production web delivery/
+    );
+    const restored = await fs.promises.readFile(path.join(fx.targetDir, `${pluginSlug}.php`), "utf8");
+    assert.ok(restored.includes("Version 1.0"), "target must be untouched");
+    const entries = await fs.promises.readdir(fx.pluginsDir);
+    assert.deepEqual(entries.sort(), [pluginSlug], "no staging/backup residue may remain");
+    assert.equal(fs.existsSync(path.join(fx.distDir, ".deploy-journal.json")), false, "no journal may be created");
+  } finally {
+    await fs.promises.rm(tmpRoot, { recursive: true, force: true }).catch(() => {});
+  }
+});
+
+test("F13/P1-02: probe timeout rolls back and records recovery-needed when predecessor proof also times out", async () => {
+  const tmpRoot = await fs.promises.mkdtemp(path.join(os.tmpdir(), "f13-runtime-timeout-"));
+  try {
+    const pluginSlug = "sample-standalone-plugin";
+    const fx = await setupRuntimeVersionedPlugin(tmpRoot, pluginSlug);
+
+    const err = await runDirectDeployTransaction({
+      zipPath: fx.v2Zip,
+      pluginSlug,
+      options: {
+        contentRoot: tmpRoot,
+        pluginsDir: fx.pluginsDir,
+        distDir: fx.distDir,
+        allowExternalConsumers: true,
+        runtimeProbeTimeoutMs: 60,
+        runtimeProbe: () => new Promise(() => {}),
+      },
+    }).catch((e) => e);
+
+    assert.match(String(err?.message), /timed out after 60ms/);
+    const restored = await fs.promises.readFile(path.join(fx.targetDir, `${pluginSlug}.php`), "utf8");
+    assert.ok(restored.includes("Version 1.0"), "disk must be restored on probe timeout");
+    assert.equal(err.runtimeRecovery?.status, "recovery-needed");
+  } finally {
+    await fs.promises.rm(tmpRoot, { recursive: true, force: true }).catch(() => {});
+  }
+});
+
+test("F13/P1-02: phase order is swap -> disk verify -> refresh -> probe -> target_verified", async () => {
+  const tmpRoot = await fs.promises.mkdtemp(path.join(os.tmpdir(), "f13-runtime-order-"));
+  try {
+    const pluginSlug = "sample-standalone-plugin";
+    const fx = await setupRuntimeVersionedPlugin(tmpRoot, pluginSlug);
+
+    const events = [];
+    const result = await atomicDeployPlugin(fx.v2Zip, pluginSlug, {
+      pluginsDir: fx.pluginsDir,
+      contentRoot: tmpRoot,
+      skipPluginLock: true,
+      onPhaseChange: async (phase) => { events.push(`phase:${phase}`); },
+      runtimeRefresh: async () => { events.push("refresh"); },
+      runtimeProbe: async () => {
+        events.push("probe");
+        return { buildId: fx.m2.buildId, ready: true };
+      },
+    });
+
+    assert.equal(result.runtimeVerification?.status, "verified");
+    assert.equal(result.buildId, fx.m2.buildId);
+    const idxSwap = events.indexOf("phase:candidate_swapped");
+    const idxRefresh = events.indexOf("refresh");
+    const idxProbe = events.indexOf("probe");
+    const idxVerified = events.indexOf("phase:target_verified");
+    assert.ok(idxSwap >= 0 && idxRefresh > idxSwap, `refresh must follow swap: ${events.join(",")}`);
+    assert.ok(idxProbe === idxRefresh + 1, `probe must immediately follow refresh: ${events.join(",")}`);
+    assert.ok(idxVerified > idxProbe, `target_verified must follow probe: ${events.join(",")}`);
+  } finally {
+    await fs.promises.rm(tmpRoot, { recursive: true, force: true }).catch(() => {});
+  }
+});
+
+test("F13/P1-02: executeWebRuntimeHealthCheck asserts identity even on HTTP 200 with token header", async () => {
+  const server = http.createServer((req, res) => {
+    res.writeHead(200, { "Content-Type": "application/json", "X-WPDev-Health-Token": "healthy-123" });
+    res.end(JSON.stringify({ build_id: "build-stale", ready: true }));
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const url = `http://127.0.0.1:${server.address().port}/build-identity.php?wpdev_build_identity=1`;
+  try {
+    await assert.rejects(
+      executeWebRuntimeHealthCheck({ healthUrl: url, healthToken: "healthy-123", expectedBuildId: "build-fresh" }),
+      /Runtime identity mismatch: serving runtime reports buildId='build-stale' but expected 'build-fresh'/
+    );
+    const ok = await executeWebRuntimeHealthCheck({
+      healthUrl: url,
+      healthToken: "healthy-123",
+      expectedBuildId: "build-stale",
+    });
+    assert.equal(ok.passed, true);
+    assert.equal(ok.buildId, "build-stale");
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});

@@ -14,6 +14,7 @@ import {
   runDirectDeployTransaction,
 } from "../build-all-standalone-plugins.mjs";
 import { runDeployCli } from "../deploy-standalone-plugin.mjs";
+import { recoverInterruptedDeployment } from "../build-cache-engine.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const execFileAsync = promisify(execFile);
@@ -155,6 +156,169 @@ runDirectDeployTransaction({
     assert.equal(fs.existsSync(targetDir), true, "Target must exist");
     const content = await readFile(path.join(targetDir, `${pluginName}.php`), "utf8");
     assert.ok(content.includes("v2"), "Target must contain v2 content");
+  } finally {
+    await rm(tmpRoot, { recursive: true, force: true }).catch(() => {});
+  }
+});
+
+test("F03/P1-02 G5: first-install failure after swap removes the candidate and writes no receipt", async () => {
+  const tmpRoot = await mkdtemp(path.join(os.tmpdir(), "f03-first-install-"));
+  try {
+    const pluginsDir = path.join(tmpRoot, "plugins");
+    const distDir = path.join(tmpRoot, "dist");
+    const pluginName = "sample-standalone-plugin";
+    const targetDir = path.join(pluginsDir, pluginName);
+    await mkdir(pluginsDir, { recursive: true });
+
+    const v2Zip = await createValidCandidateZip({ tmpRoot, pluginName, version: "v2" });
+
+    await assert.rejects(
+      runDirectDeployTransaction({
+        zipPath: v2Zip,
+        pluginSlug: pluginName,
+        options: {
+          contentRoot: tmpRoot,
+          pluginsDir,
+          distDir,
+          injectFailure: "after_swap_before_receipt",
+        },
+      }),
+      /Injected failure after swap, before receipt publish/,
+    );
+
+    assert.equal(fs.existsSync(targetDir), false, "Rejected first-install candidate must not remain serving");
+    const receiptFile = path.join(distDir, ".deploy-receipts", `${pluginName}.receipt.json`);
+    assert.equal(fs.existsSync(receiptFile), false, "No receipt may exist for a rejected first install");
+  } finally {
+    await rm(tmpRoot, { recursive: true, force: true }).catch(() => {});
+  }
+});
+
+test("F03/P1-02 G5: failure after receipt publish reverts disk and receipt to the predecessor", async () => {
+  const tmpRoot = await mkdtemp(path.join(os.tmpdir(), "f03-receipt-revert-"));
+  try {
+    const pluginsDir = path.join(tmpRoot, "plugins");
+    const distDir = path.join(tmpRoot, "dist");
+    const pluginName = "sample-standalone-plugin";
+    const targetDir = path.join(pluginsDir, pluginName);
+
+    await mkdir(targetDir, { recursive: true });
+    await writeFile(path.join(targetDir, `${pluginName}.php`), "<?php echo 'v1';");
+    const receiptsDir = path.join(distDir, ".deploy-receipts");
+    await mkdir(receiptsDir, { recursive: true });
+    const originalReceipt = { consumer: pluginName, marker: "predecessor-receipt" };
+    const receiptFile = path.join(receiptsDir, `${pluginName}.receipt.json`);
+    await writeFile(receiptFile, JSON.stringify(originalReceipt, null, 2), "utf8");
+
+    const v2Zip = await createValidCandidateZip({ tmpRoot, pluginName, version: "v2" });
+
+    await assert.rejects(
+      runDirectDeployTransaction({
+        zipPath: v2Zip,
+        pluginSlug: pluginName,
+        options: {
+          contentRoot: tmpRoot,
+          pluginsDir,
+          distDir,
+          injectFailure: "after_receipt_before_commit",
+        },
+      }),
+      /Injected failure after receipt publish, before journal commit/,
+    );
+
+    const content = await readFile(path.join(targetDir, `${pluginName}.php`), "utf8");
+    assert.ok(content.includes("v1"), "Predecessor bytes must be restored on disk");
+    const reverted = JSON.parse(await readFile(receiptFile, "utf8"));
+    assert.deepEqual(reverted, originalReceipt, "Published receipt must be reverted to the predecessor receipt");
+    const journal = JSON.parse(await readFile(path.join(distDir, ".deploy-journal.json"), "utf8"));
+    assert.equal(journal.phase, "rolled_back", "Journal must record the completed rollback");
+  } finally {
+    await rm(tmpRoot, { recursive: true, force: true }).catch(() => {});
+  }
+});
+
+async function crashAfterBackupRename(tmpRoot) {
+  const pluginsDir = path.join(tmpRoot, "plugins");
+  const distDir = path.join(tmpRoot, "dist");
+  const pluginName = "sample-standalone-plugin";
+  const targetDir = path.join(pluginsDir, pluginName);
+  await mkdir(targetDir, { recursive: true });
+  await writeFile(path.join(targetDir, `${pluginName}.php`), "<?php echo 'v1-healthy';");
+  await writeFile(
+    path.join(targetDir, "build-identity.php"),
+    "<?php\n$wpdevBuildIdentity = array('build_id' => 'build-v1', 'consumer' => 'sample-standalone-plugin');\nreturn $wpdevBuildIdentity;\n",
+  );
+  const v2Zip = await createValidCandidateZip({ tmpRoot, pluginName, version: "v2" });
+  const helperScript = path.join(tmpRoot, "crash-deploy.mjs");
+  const packageBuildPath = path.resolve(__dirname, "../build-all-standalone-plugins.mjs");
+  await writeFile(
+    helperScript,
+    `import { runDirectDeployTransaction } from "${packageBuildPath}";
+runDirectDeployTransaction({
+  zipPath: "${v2Zip}",
+  pluginSlug: "${pluginName}",
+  options: {
+    contentRoot: "${tmpRoot}",
+    pluginsDir: "${pluginsDir}",
+    distDir: "${distDir}",
+    onPhaseChange: async (phase) => {
+      if (phase === "backup_renamed") {
+        process.kill(process.pid, "SIGKILL");
+      }
+    },
+  },
+}).catch(() => process.exit(1));
+`,
+    "utf8",
+  );
+  try {
+    await execFileAsync("node", [helperScript]);
+  } catch {
+    // Expected SIGKILL termination.
+  }
+  return { pluginsDir, distDir, pluginName, targetDir };
+}
+
+test("F03/P1-02 G2: interrupted recovery probes the restored predecessor identity", async () => {
+  const tmpRoot = await mkdtemp(path.join(os.tmpdir(), "f03-recovery-probe-"));
+  try {
+    const { pluginsDir, distDir, pluginName, targetDir } = await crashAfterBackupRename(tmpRoot);
+    const journalFile = path.join(distDir, ".deploy-journal.json");
+    assert.equal(fs.existsSync(journalFile), true, "Interrupted journal must exist");
+
+    // Stale serving identity after disk restore: recovery must fail closed
+    // instead of declaring the rollback complete.
+    await assert.rejects(
+      recoverInterruptedDeployment({
+        journalFile,
+        pluginsDir,
+        distDir,
+        runtimeProbe: async () => ({ buildId: "build-STALE", consumer: pluginName, ready: true }),
+      }),
+      /Runtime identity mismatch|Rollback failed/,
+    );
+    const contentAfterStale = await readFile(path.join(targetDir, `${pluginName}.php`), "utf8");
+    assert.ok(contentAfterStale.includes("v1-healthy"), "Disk restore still happened before the failed proof");
+  } finally {
+    await rm(tmpRoot, { recursive: true, force: true }).catch(() => {});
+  }
+});
+
+test("F03/P1-02 G2: interrupted recovery succeeds when the pool proves the predecessor", async () => {
+  const tmpRoot = await mkdtemp(path.join(os.tmpdir(), "f03-recovery-probe-ok-"));
+  try {
+    const { pluginsDir, distDir, pluginName, targetDir } = await crashAfterBackupRename(tmpRoot);
+    const journalFile = path.join(distDir, ".deploy-journal.json");
+    const result = await recoverInterruptedDeployment({
+      journalFile,
+      pluginsDir,
+      distDir,
+      runtimeProbe: async () => ({ buildId: "build-v1", consumer: pluginName, ready: true }),
+    });
+    assert.equal(result.recovered, true);
+    const content = await readFile(path.join(targetDir, `${pluginName}.php`), "utf8");
+    assert.ok(content.includes("v1-healthy"), "Predecessor must be restored");
+    assert.equal(fs.existsSync(path.join(targetDir, "build-identity.php")), true);
   } finally {
     await rm(tmpRoot, { recursive: true, force: true }).catch(() => {});
   }

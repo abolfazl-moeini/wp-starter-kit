@@ -34,6 +34,7 @@ export async function verifyProfileSArtifact({
   stripComments,
   inlineFramework,
   obfuscate,
+  capabilities,
   targetPhp = "7.4",
   phpBin,
   requireManifest = true,
@@ -126,13 +127,39 @@ export async function verifyProfileSArtifact({
     }
 
     const hasFrameworkClosure = fs.existsSync(path.join(extractedPlugin, "src", "FrameworkClosure"));
+    // Expectation derivation (P1-03): explicit params win, then the plan
+    // capability tuple, then the tuple embedded in the artifact manifest
+    // itself (standalone verification of a ZIP stays self-consistent),
+    // then the legacy profile-name inference for pre-contract artifacts.
+    let embeddedCapabilities;
+    if (capabilities === undefined && stripComments === undefined) {
+      try {
+        const embeddedManifest = JSON.parse(
+          await readFile(path.join(extractedPlugin, "artifact-manifest.json"), "utf8"),
+        );
+        if (embeddedManifest && typeof embeddedManifest === "object") {
+          embeddedCapabilities = embeddedManifest.capabilities;
+        }
+      } catch {
+        embeddedCapabilities = undefined;
+      }
+    }
+    const effectiveCapabilities = capabilities ?? embeddedCapabilities;
     const expectInlineFramework = inlineFramework !== undefined
       ? Boolean(inlineFramework)
-      : hasFrameworkClosure;
-    const expectObfuscate = Boolean(obfuscate);
+      : effectiveCapabilities?.inlineFramework !== undefined
+        ? Boolean(effectiveCapabilities.inlineFramework)
+        : hasFrameworkClosure;
+    const expectObfuscate = obfuscate !== undefined
+      ? Boolean(obfuscate)
+      : effectiveCapabilities?.obfuscate !== undefined
+        ? Boolean(effectiveCapabilities.obfuscate)
+        : Boolean(profile === "s");
     const expectStripComments = stripComments !== undefined
       ? Boolean(stripComments)
-      : (profile === "s");
+      : effectiveCapabilities?.stripComments !== undefined
+        ? Boolean(effectiveCapabilities.stripComments)
+        : (profile === "s");
 
     const batchScript = `
     $main = $argv[1];
@@ -142,6 +169,14 @@ export async function verifyProfileSArtifact({
     $fwCommentErrors = [];
 
     function verifySingleFile($f, $main, &$syntaxErrors, &$commentErrors, &$fwCommentErrors) {
+        // Dual-load php-fault-tolerance Real/ tree is intentional PHP 8.1+
+        // (loaded only on >=8.1; Stub/ is the <8.1 path — mirrors the
+        // release-audit lint exclusion). Tokenizing it under the exact
+        // target interpreter (7.4) would false-fail on enum syntax in
+        // files the 7.4 runtime never loads.
+        if (strpos(str_replace('\\\\', '/', $f), '/php-fault-tolerance/src/Real/') !== false) {
+            return;
+        }
         $fileSize = filesize($f);
         if ($fileSize > 200000) {
             $escaped = escapeshellarg($f);
@@ -172,6 +207,13 @@ export async function verifyProfileSArtifact({
         foreach ($tokens as $t) {
             if (is_array($t) && ($t[0] === T_DOC_COMMENT || $t[0] === T_COMMENT)) {
                 if (stripos($t[1], 'Plugin Name:') !== false || stripos($t[1], 'SPDX-License') !== false || stripos($t[1], 'Copyright') !== false) {
+                    continue;
+                }
+                // On PHP < 8.0, #[Attribute] lexes as a #-comment. Attributes
+                // are not strippable comments (the strip pass keeps them by
+                // design on >=8.0 tokenization), so do not flag them when
+                // this scan itself runs under the 7.4 target interpreter.
+                if (strpos($t[1], '#[') === 0) {
                     continue;
                 }
                 $err = $f . ': ' . trim(function_exists('mb_substr') ? mb_substr($t[1], 0, 50, 'UTF-8') : substr($t[1], 0, 50));

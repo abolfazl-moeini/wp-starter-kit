@@ -57,9 +57,11 @@ test("Test Tiers: validateCanonicalTestRegistry validates disjoint tier partitio
   assert.equal(val.valid, true, `Registry must be valid: ${val.reason}`);
   assert.equal(val.tiers.meta, 1);
   assert.equal(val.tiers.unit, 35);
-  assert.equal(val.tiers.contract, 50);
+  // 50 baseline + runtime-verification (P1-02 WIP) + build-plan-contract
+  // (P1-03) + target-php-cache-binding (P1-05) + closure-coinstall-boot (P1-04).
+  assert.equal(val.tiers.contract, 54);
   assert.equal(val.tiers.integration, 2);
-  assert.equal(val.totalTests, 88);
+  assert.equal(val.totalTests, 92);
 });
 
 test("external artifact tests bind from the filename and build source stays product-agnostic", async () => {

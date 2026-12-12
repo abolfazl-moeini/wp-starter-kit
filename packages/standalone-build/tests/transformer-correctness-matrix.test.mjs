@@ -130,8 +130,10 @@ echo 'TRANSFORMER_CORRECTNESS_MATRIX_SUCCESS';
     // Phase 2: Transform batch
     await execFileAsync("php", [transformerScript, "--batch", tmpDir, mapFile, "test-seed", "runner.php"]);
 
-    // Execute runner.php with transformed code
-    const { stdout } = await execFileAsync("php", [path.join(tmpDir, "runner.php")]);
+    // Execute runner.php with transformed code. The runner's checks are
+    // PHP assert()s — force them on, otherwise a production php.ini
+    // (zend.assertions=-1) would let the matrix pass vacuously (P2-02).
+    const { stdout } = await execFileAsync("php", ["-d", "zend.assertions=1", "-d", "assert.exception=1", path.join(tmpDir, "runner.php")]);
     assert.ok(stdout.includes("TRANSFORMER_CORRECTNESS_MATRIX_SUCCESS"));
   } finally {
     await rm(tmpDir, { recursive: true, force: true });

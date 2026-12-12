@@ -94,7 +94,7 @@ export const LEGACY_PRESETS = Object.freeze({
   }),
 });
 
-const SUPPORTED_PHP_TARGETS = new Set(["7.4", "8.0", "8.1", "8.2", "8.3"]);
+const SUPPORTED_PHP_TARGETS = new Set(["7.4", "8.0", "8.1", "8.2", "8.3", "8.4", "8.5"]);
 
 /**
  * Release routing (per-target, registry-driven, fail-closed).
@@ -118,6 +118,12 @@ function normalizeReleaseProfile(value) {
     return "spaghetti";
   }
   if (profile === "standalone") {
+    return "standalone";
+  }
+  // Central `--profile=clean` is the inline-only (standalone) preset; the
+  // assembler-level legacy name and the registry-level name denote the same
+  // capability tuple, so alias instead of rejecting a documented profile.
+  if (profile === "clean") {
     return "standalone";
   }
   return null;
@@ -183,6 +189,7 @@ export function computePlanFingerprint(planData) {
       frameworkFlatten: Boolean(planData.capabilities?.frameworkFlatten),
       frameworkStrip: Boolean(planData.capabilities?.frameworkStrip),
       frameworkMangle: Boolean(planData.capabilities?.frameworkMangle),
+      stripComments: Boolean(planData.capabilities?.stripComments),
     },
     targetPhp: planData.targetPhp,
     skipZip: Boolean(planData.skipZip),
@@ -222,6 +229,68 @@ export function deriveCapabilityTag(capabilities) {
   if (capabilities.spaghetti) parts.push("spaghetti");
   if (capabilities.obfuscate) parts.push("obfuscated");
   return parts.length > 0 ? parts.join("-") : "clean";
+}
+
+/**
+ * Single effective transform policy derived once from the plan capabilities.
+ *
+ * This is the ONLY place stage flags are decided. The assembler passes this
+ * policy verbatim to --dump-map, --batch, the artifact verifier, and the
+ * manifest writer, so the observed transformation can never diverge from
+ * the plan (P1-03). Defaults reproduce the historically shipped assembler
+ * flag derivation exactly:
+ *   flatten=spaghetti, mangle=obfuscate, strip=obfuscate,
+ *   frameworkFlatten=inline&&obfuscate, frameworkStrip=inline,
+ *   frameworkMangle=obfuscate.
+ * Explicit plan fields (frameworkFlatten/frameworkStrip/frameworkMangle/
+ * stripComments) always win over the defaults.
+ */
+export function deriveTransformPolicy(capabilities = {}) {
+  const inlineFramework = Boolean(capabilities.inlineFramework);
+  const spaghetti = Boolean(capabilities.spaghetti);
+  const obfuscate = Boolean(capabilities.obfuscate);
+  return Object.freeze({
+    flatten: spaghetti,
+    mangle: obfuscate,
+    stripComments:
+      capabilities.stripComments !== undefined ? Boolean(capabilities.stripComments) : obfuscate,
+    frameworkFlatten:
+      capabilities.frameworkFlatten !== undefined
+        ? Boolean(capabilities.frameworkFlatten)
+        : Boolean(inlineFramework && obfuscate),
+    frameworkStrip:
+      capabilities.frameworkStrip !== undefined
+        ? Boolean(capabilities.frameworkStrip)
+        : inlineFramework,
+    frameworkMangle:
+      capabilities.frameworkMangle !== undefined
+        ? Boolean(capabilities.frameworkMangle)
+        : Boolean(inlineFramework && obfuscate),
+  });
+}
+
+/**
+ * Single stable mapping from a capability tuple to the manifest
+ * `resolvedProfile` label (P1-03 §4). Shared by the planner, the assembler,
+ * and manifest validation so every accepted tuple is self-consistent.
+ * Legacy labels are preserved: Profile S = (inline, spaghetti, obfuscate),
+ * clean = inline-only or no transforms, standalone-spaghetti =
+ * spaghetti without obfuscation (with or without inlining).
+ */
+export function deriveResolvedProfile(capabilities = {}) {
+  const inlineFramework = Boolean(capabilities.inlineFramework);
+  const spaghetti = Boolean(capabilities.spaghetti);
+  const obfuscate = Boolean(capabilities.obfuscate);
+  if (inlineFramework && spaghetti && obfuscate) {
+    return "s";
+  }
+  if (!spaghetti && !obfuscate) {
+    return "clean";
+  }
+  if (spaghetti && !obfuscate) {
+    return "standalone-spaghetti";
+  }
+  return deriveCapabilityTag(capabilities);
 }
 
 export function resolveArtifactZipName(plan) {
@@ -407,15 +476,32 @@ export function createBuildPlan(rawOptions = {}) {
     obfuscate = false;
   }
 
+  // Effective stage flags. Defaults reproduce the historically shipped
+  // assembler derivation (see deriveTransformPolicy); explicit booleans are
+  // honored verbatim and flow unchanged into the transformer, verifier,
+  // and manifest. Framework-only stages require inlining: enabling one
+  // while inlineFramework=false is a contradictory plan, rejected here
+  // (before any source staging) instead of being silently dropped later.
   const frameworkFlatten = rawOptions.frameworkFlatten !== undefined
     ? Boolean(rawOptions.frameworkFlatten)
-    : Boolean(inlineFramework);
+    : Boolean(inlineFramework && obfuscate);
   const frameworkStrip = rawOptions.frameworkStrip !== undefined
     ? Boolean(rawOptions.frameworkStrip)
     : Boolean(inlineFramework);
   const frameworkMangle = rawOptions.frameworkMangle !== undefined
     ? Boolean(rawOptions.frameworkMangle)
     : Boolean(inlineFramework && obfuscate);
+  const stripComments = rawOptions.stripComments !== undefined
+    ? Boolean(rawOptions.stripComments)
+    : Boolean(obfuscate);
+
+  for (const field of ["frameworkFlatten", "frameworkStrip", "frameworkMangle"]) {
+    if (!inlineFramework && rawOptions[field] === true) {
+      throw new Error(
+        `Contradictory options: '${field}'=true requires inlineFramework=true (framework track is inactive when inlining is off)`,
+      );
+    }
+  }
 
   const capabilities = Object.freeze({
     inlineFramework,
@@ -424,6 +510,7 @@ export function createBuildPlan(rawOptions = {}) {
     frameworkFlatten,
     frameworkStrip,
     frameworkMangle,
+    stripComments,
   });
 
   // Source / provider descriptors
@@ -457,7 +544,38 @@ export function createBuildPlan(rawOptions = {}) {
     overwriteExistingMin,
   });
 
-  // Preservation policy
+  // Preservation policy. The transformer pass derives preservation from
+  // source analysis (hook strings, public contracts, reflection/dynamic
+  // edges) but does not yet accept plan-supplied freeze lists: accepting
+  // and fingerprinting them without transporting them into symbol
+  // discovery/emission silently broke the contract (P1-03). Reject any
+  // nonempty list with a field-specific diagnostic until the pass
+  // implements typed transport; empty lists (the default) stay valid.
+  const PRESERVATION_FIELDS = [
+    "frozenClasses",
+    "frozenFunctions",
+    "frozenConstants",
+    "frozenProperties",
+    "frozenMethods",
+    "frozenVars",
+    "gettextDomains",
+    "reflectionCallbacks",
+  ];
+  for (const field of PRESERVATION_FIELDS) {
+    const value = rawOptions[field];
+    if (value === undefined || value === null) continue;
+    if (!Array.isArray(value)) {
+      throw new Error(`BuildPlan option '${field}' must be an array, got ${typeof value}`);
+    }
+    if (value.length > 0) {
+      throw new Error(
+        `BuildPlan preservation option '${field}' is not implemented by the transformer pass yet: ` +
+          `nonempty '${field}' (${value.length} entries) is rejected fail-closed instead of being silently ignored. ` +
+          "Remove the entries (source-derived preservation still applies) or wait for typed preservation transport.",
+      );
+    }
+  }
+
   const preservationPolicy = Object.freeze({
     frozenClasses: Object.freeze([...(rawOptions.frozenClasses || [])]),
     frozenFunctions: Object.freeze([...(rawOptions.frozenFunctions || [])]),
@@ -500,6 +618,13 @@ export function createBuildPlan(rawOptions = {}) {
     schemaVersion: BUILD_PLAN_SCHEMA_VERSION,
     consumer,
     targetPhp,
+    // Execution inputs (P1-05): carried on the plan so the central pipeline
+    // cannot drop them between CLI parsing and orchestration. They are not
+    // part of the logical plan fingerprint; interpreter identity and the
+    // enforcement obligation are bound into cache/toolchain fingerprints
+    // and exact-target evidence instead.
+    phpBin: rawOptions.phpBin ? String(rawOptions.phpBin) : null,
+    enforceTargetPhp: Boolean(rawOptions.enforceTargetPhp),
     capabilities,
     source,
     assetPolicy,
@@ -538,6 +663,11 @@ export function validateBuildPlan(plan) {
   for (const flag of CAPABILITY_FLAGS) {
     if (typeof plan.capabilities[flag] !== "boolean") {
       throw new Error(`BuildPlan capability flag '${flag}' must be a boolean`);
+    }
+  }
+  for (const flag of ["frameworkFlatten", "frameworkStrip", "frameworkMangle", "stripComments"]) {
+    if (plan.capabilities[flag] !== undefined && typeof plan.capabilities[flag] !== "boolean") {
+      throw new Error(`BuildPlan capability flag '${flag}' must be a boolean when present`);
     }
   }
   if (!plan.artifactIdentity?.fingerprint) {

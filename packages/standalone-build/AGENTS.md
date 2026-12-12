@@ -38,8 +38,8 @@ wp-starter-kit/packages/standalone-build/
 ├── rector-downgrade-php74.php         # AST Rector downgrade pass (PHP >=8.0 -> 7.4)
 ├── plan3/
 │   └── transformer.php                # High-speed PHP token-based obfuscator / mangler (token_get_all)
-├── safe-ast-obfuscator.php            # Safe AST obfuscation utility
-├── heavy-obfuscator.php               # Heavy control-flow flattening & string encryption
+├── safe-ast-obfuscator.php            # LEGACY: standalone AST utility, NOT in the active Profile S path
+├── heavy-obfuscator.php               # LEGACY: experimental control-flow flattening, NOT the Profile S transformer (Profile S uses plan3/transformer.php)
 ├── verify-profile-s-artifact.mjs      # Black-box verification runner for assembled ZIPs
 ├── test-dependency-registry.mjs       # Canonical test matrix, tiers & required evidence
 ├── test-impact-map.mjs                # Git diff -> Impacted test suite resolver

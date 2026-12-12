@@ -14,7 +14,7 @@ import {
 } from "../../create-wp-project/src/release/prepare-release.js";
 import { loadTargetRegistry, listStandaloneConsumers } from "../target-registry.mjs";
 import { readZipEntries } from "../canonical-artifact-manifest.mjs";
-import { parsePipelineArgs } from "../build-all-standalone-plugins.mjs";
+import { parsePipelineArgs, syncDistToDeployArtifacts } from "../build-all-standalone-plugins.mjs";
 import {
   validateCachedTargetArtifact,
   createTargetCacheRecord,
@@ -639,6 +639,40 @@ test("F12/P1-01: failed final audit preserves previously published ZIP and direc
       "previous-release-marker",
       "failed audit must leave the previous published directory untouched"
     );
+  } finally {
+    await fs.promises.rm(tmpRoot, { recursive: true, force: true }).catch(() => {});
+  }
+});
+
+test("P2-03: digest-keyed release retention and durable mirror-mismatch record", async () => {
+  const tmpRoot = await fs.promises.mkdtemp(path.join(os.tmpdir(), "f12-retention-"));
+  try {
+    const distDir = path.join(tmpRoot, "dist");
+    const mirrorDir = path.join(tmpRoot, "deploy-artifacts");
+    await fs.promises.mkdir(distDir, { recursive: true });
+    await fs.promises.mkdir(mirrorDir, { recursive: true });
+    const goodBytes = Buffer.from("good-artifact-bytes");
+    const badBytes = Buffer.from("foreign-artifact-bytes");
+    await fs.promises.writeFile(path.join(distDir, "good.zip"), goodBytes);
+    await fs.promises.writeFile(path.join(distDir, "bad.zip"), badBytes);
+    const { createHash } = await import("node:crypto");
+    const goodDigest = createHash("sha256").update(goodBytes).digest("hex");
+
+    const result = await syncDistToDeployArtifacts(distDir, {
+      deployArtifactsDir: mirrorDir,
+      expectedZipSha256: [goodDigest],
+      logger: { log() {}, warn() {} },
+    });
+
+    assert.deepEqual(result.mismatched, ["bad.zip"]);
+    // Approved bytes retained immutably by digest; foreign bytes are not.
+    const retained = await fs.promises.readFile(path.join(distDir, "releases", `${goodDigest}.zip`));
+    assert.ok(retained.equals(goodBytes), "retained release must be byte-identical to the approved artifact");
+    assert.equal(fs.existsSync(path.join(mirrorDir, "bad.zip")), false, "mismatched ZIP must not be mirrored");
+    // Mismatch persisted as retryable delivery evidence.
+    const record = JSON.parse(await fs.promises.readFile(path.join(distDir, ".mirror-mismatches.json"), "utf8"));
+    assert.deepEqual(record.mismatched, ["bad.zip"]);
+    assert.ok(Array.isArray(record.expectedDigests) && record.expectedDigests.includes(goodDigest));
   } finally {
     await fs.promises.rm(tmpRoot, { recursive: true, force: true }).catch(() => {});
   }

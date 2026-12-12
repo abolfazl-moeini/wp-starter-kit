@@ -82,12 +82,56 @@ class SyncJob {
     const ticketsSource = await readFile(path.join(rootDir, "tickets", "Model", "SyncJob.php"), "utf8");
     assert.ok(
       crmSource.includes("namespace WPDev\\Modules\\Crm\\Model"),
-      "Retained namespace declaration must survive flattening"
+      "Pre-transform source sanity (crm)"
     );
     assert.ok(
       ticketsSource.includes("namespace WPDev\\Modules\\Tickets\\Model"),
-      "Retained namespace declaration must survive flattening"
+      "Pre-transform source sanity (tickets)"
     );
+
+    // P2-02: retention must survive the production --batch transform and
+    // execute — retaining namespaces only in the dumped map while the
+    // emitted files flatten would reintroduce the short-name collision.
+    const mapFile = path.join(rootDir, "symbol-map.json");
+    await execFileAsync("php", [
+      "-d",
+      "memory_limit=1G",
+      TRANSFORMER_PHP,
+      "--batch",
+      rootDir,
+      mapFile,
+      "namespaced-collision-seed",
+      "",
+      "--flatten=1",
+      "--mangle=1",
+      "--strip-comments=1",
+    ], { maxBuffer: 50 * 1024 * 1024 });
+
+    const crmTransformed = await readFile(path.join(rootDir, "crm", "Model", "SyncJob.php"), "utf8");
+    const ticketsTransformed = await readFile(path.join(rootDir, "tickets", "Model", "SyncJob.php"), "utf8");
+    assert.ok(
+      crmTransformed.includes("namespace WPDev\\Modules\\Crm\\Model"),
+      "Retained namespace declaration must survive the batch transform (crm)"
+    );
+    assert.ok(
+      ticketsTransformed.includes("namespace WPDev\\Modules\\Tickets\\Model"),
+      "Retained namespace declaration must survive the batch transform (tickets)"
+    );
+
+    const runnerPath = path.join(rootDir, "runner.php");
+    await writeFile(
+      runnerPath,
+      `<?php
+require __DIR__ . '/crm/Model/SyncJob.php';
+require __DIR__ . '/tickets/Model/SyncJob.php';
+$a = new \\WPDev\\Modules\\Crm\\Model\\SyncJob();
+$b = new \\WPDev\\Modules\\Tickets\\Model\\SyncJob();
+echo $a->run(), '|', $b->run(), '|', (get_class($a) === get_class($b) ? 'same' : 'distinct');
+`,
+      "utf8",
+    );
+    const { stdout } = await execFileAsync("php", ["-d", "zend.assertions=1", "-d", "assert.exception=1", runnerPath]);
+    assert.ok(stdout.includes("1|2|distinct"), `Both colliding classes must execute distinctly after transform, got: ${stdout}`);
   } finally {
     await rm(rootDir, { recursive: true, force: true });
   }

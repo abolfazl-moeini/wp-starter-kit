@@ -258,26 +258,101 @@ function blankPhpNoise(src) {
 }
 
 /**
- * Parse declared class-like symbols of one PHP file.
- * Returns { namespace, declarations: [{kind, name, fqcn}] }.
- * Braced multi-namespace files are reported via warnings and skipped (the
- * inlined framework tree uses unbracketed single-namespace files).
+ * Parse declared class-like symbols of one PHP file, segment by segment.
+ * Returns { namespace, declarations: [{kind, name, fqcn}], braced }.
+ *
+ * Braced namespaces (`namespace Foo { ... }`, including multiple blocks and
+ * the global `namespace { }` form) are parsed per block instead of being
+ * skipped: dependency trees (BerlinDB & friends) use them legitimately,
+ * and a shipped file that the classmap cannot see is a silent autoload
+ * hole. Unbracketed files are split at each `namespace X;` statement so
+ * multi-namespace files attribute declarations to the right segment
+ * instead of misattributing everything to the first namespace.
+ * Input must already have comments/strings blanked (blankPhpNoise), so
+ * every remaining brace is structural.
  */
 function parsePhpDeclarations(cleanSrc) {
-  const nsMatch = cleanSrc.match(/(?:^|[;{}]|\?>|<\?php)\s*namespace\s+\\?([A-Za-z0-9_\\]+)\s*;/m);
-  const namespace = nsMatch ? nsMatch[1].replace(/^\\+|\\+$/g, "") : "";
-  if (/(?:^|[;{}]|\?>|<\?php)\s*namespace\s*[{;]/m.test(cleanSrc) && !nsMatch) {
-    return { namespace: "", declarations: [], braced: true };
+  const DECL_RE = /(?:^|[;{}]|\?>|<\?php)\s*(?:abstract\s+|final\s+|readonly\s+)*(class|interface|trait|enum)\s+([A-Za-z_\x80-\xff][A-Za-z0-9_\x80-\xff]*)/gm;
+
+  const collectFrom = (text, namespace, declarations) => {
+    const re = new RegExp(DECL_RE.source, "gm");
+    let m;
+    while ((m = re.exec(text)) !== null) {
+      declarations.push({
+        kind: m[1],
+        name: m[2],
+        fqcn: namespace !== "" ? `${namespace}\\${m[2]}` : m[2],
+      });
+    }
+  };
+
+  // Segment partition: [{namespace, text}] covering the whole file.
+  const segments = [];
+  const bracedRe = /(?:^|[;{}]|\?>|<\?php)\s*namespace\s+\\?([A-Za-z0-9_\\]*)\s*\{/gm;
+  let bm;
+  let sawBraced = false;
+  while ((bm = bracedRe.exec(cleanSrc)) !== null) {
+    sawBraced = true;
+    const openBrace = cleanSrc.indexOf("{", bm.index);
+    let depth = 0;
+    let closeBrace = -1;
+    for (let i = openBrace; i < cleanSrc.length; i++) {
+      if (cleanSrc[i] === "{") depth++;
+      else if (cleanSrc[i] === "}") {
+        depth--;
+        if (depth === 0) { closeBrace = i; break; }
+      }
+    }
+    if (closeBrace === -1) break; // unbalanced: caller treats leftovers as global segment
+    const ns = (bm[1] || "").replace(/^\\+|\\+$/g, "");
+    segments.push({ namespace: ns, start: openBrace + 1, end: closeBrace });
+    bracedRe.lastIndex = closeBrace + 1;
   }
+
   const declarations = [];
-  const re = /(?:^|[;{}]|\?>|<\?php)\s*(?:abstract\s+|final\s+|readonly\s+)*(class|interface|trait|enum)\s+([A-Za-z_\x80-\xff][A-Za-z0-9_\x80-\xff]*)/gm;
-  let m;
-  while ((m = re.exec(cleanSrc)) !== null) {
-    const kind = m[1];
-    const name = m[2];
-    declarations.push({ kind, name, fqcn: namespace !== "" ? `${namespace}\\${name}` : name });
+  if (sawBraced && segments.length > 0) {
+    for (const seg of segments) {
+      collectFrom(";" + cleanSrc.slice(seg.start, seg.end), seg.namespace, declarations);
+    }
+    // Code outside braced blocks (declare directives, closing tags) can
+    // only be global-segment code; scan it as such rather than dropping it.
+    let cursor = 0;
+    const outside = [];
+    for (const seg of [...segments].sort((a, b) => a.start - b.start)) {
+      if (seg.start > cursor) outside.push(cleanSrc.slice(cursor, seg.start));
+      cursor = Math.max(cursor, seg.end + 1);
+    }
+    if (cursor < cleanSrc.length) outside.push(cleanSrc.slice(cursor));
+    for (const text of outside) collectFrom(text, "", declarations);
+    return { namespace: segments[0].namespace, declarations, braced: true };
   }
-  return { namespace, declarations, braced: false };
+
+  // Unbracketed: split at each `namespace X;` statement.
+  const nsRe = /(?:^|[;{}]|\?>|<\?php)\s*namespace\s+\\?([A-Za-z0-9_\\]+)\s*;/gm;
+  let globalText = "";
+  let currentNs = "";
+  let last = 0;
+  let firstNs = null;
+  let nm;
+  while ((nm = nsRe.exec(cleanSrc)) !== null) {
+    const stmtStart = nm.index;
+    const stmtEnd = nm.index + nm[0].length;
+    const before = cleanSrc.slice(last, stmtStart);
+    if (currentNs === "" && firstNs === null) globalText += before;
+    else if (before.trim() !== "") segments.push({ namespace: currentNs, text: before });
+    currentNs = nm[1].replace(/^\\+|\\+$/g, "");
+    if (firstNs === null) firstNs = currentNs;
+    last = stmtEnd;
+  }
+  const tail = cleanSrc.slice(last);
+  if (firstNs === null) {
+    collectFrom(cleanSrc, "", declarations);
+    return { namespace: "", declarations, braced: false };
+  }
+  if (globalText.trim() !== "") collectFrom(globalText, "", declarations);
+  for (const seg of segments) collectFrom(seg.text, seg.namespace, declarations);
+  collectFrom(tail, currentNs, declarations);
+  return { namespace: firstNs, declarations, braced: false };
 }
 
 /**
@@ -378,14 +453,24 @@ export async function generateClosureClassmap(targetDir) {
     "Assets",
   ];
 
+  // Case-insensitive identity (PHP class names are case-insensitive):
+  // lowercased FQCN -> { fqcn, rel, sha256 } of the winning declaration.
+  const seenSymbols = new Map();
+
   async function visit(curDir) {
     const entries = await readdir(curDir, { withFileTypes: true });
+    // Deterministic traversal: winner selection and diagnostics must not
+    // depend on filesystem enumeration order.
+    entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
     for (const entry of entries) {
       if (entry.name.startsWith(".")) continue;
       const full = path.join(curDir, entry.name);
       if (entry.isDirectory()) {
         const lower = entry.name.toLowerCase();
-        if (["views", "assets", "node_modules", ".git", "vendor", "dependencies"].includes(lower)) continue;
+        // NOTE: "dependencies" is deliberately NOT skipped (P1-04): copied
+        // dependency trees must be reachable through the closure classmap,
+        // or the loader's legacy fallbacks consult an empty map for them.
+        if (["views", "assets", "node_modules", ".git", "vendor", "tests", "unit-tests"].includes(lower)) continue;
         await visit(full);
         continue;
       }
@@ -395,16 +480,30 @@ export async function generateClosureClassmap(targetDir) {
       const src = await readFile(full, "utf8");
       const clean = blankPhpNoise(src);
       const { declarations, braced } = parsePhpDeclarations(clean);
-      if (braced) {
-        warnings.push(`braced multi-namespace file skipped for classmap: ${rel}`);
+      if (braced && declarations.length === 0 && /\b(class|interface|trait|enum)\s+[A-Za-z_]/.test(clean)) {
+        warnings.push(`braced-namespace file yielded no declarations for classmap: ${rel}`);
         continue;
       }
+      const fileSha = crypto.createHash("sha256").update(src).digest("hex");
       for (const decl of declarations) {
-        if (map[decl.fqcn] !== undefined && map[decl.fqcn] !== rel) {
-          warnings.push(`duplicate declaration ${decl.fqcn}: ${map[decl.fqcn]} vs ${rel} (first wins)`);
-          continue;
+        const key = decl.fqcn.toLowerCase();
+        const seen = seenSymbols.get(key);
+        if (seen && seen.rel !== rel) {
+          if (seen.sha256 === fileSha) {
+            // Byte-identical copies (mirrored trees): deterministic first
+            // wins in sorted traversal order, recorded for visibility.
+            warnings.push(`duplicate declaration ${decl.fqcn}: ${seen.rel} vs ${rel} (identical content, first wins)`);
+            continue;
+          }
+          throw new Error(
+            `Ambiguous closure symbol ${decl.fqcn}: declared by both ${seen.rel} and ${rel} with different content. ` +
+              "The closure classmap cannot resolve this symbol unambiguously; remove or rename one declaration.",
+          );
         }
-        map[decl.fqcn] = rel;
+        if (!seen) {
+          seenSymbols.set(key, { fqcn: decl.fqcn, rel, sha256: fileSha });
+          map[decl.fqcn] = rel;
+        }
       }
       const base = entry.name.toLowerCase();
       const inTraitsDir = full.toLowerCase().split(path.sep).includes("traits");
@@ -553,7 +652,15 @@ export async function enrichClosureClassmapFile(closureDir, symbolClasses) {
     const existing = map[mangled] ?? additions[mangled];
     if (existing !== undefined) {
       if (existing !== map[fqcn]) {
-        warnings.push(`shared emitted destination ${mangled} (C1 gate rejects this build)`);
+        // Two distinct originals emitting to one destination is a C1
+        // short-name collision: both declarations would load under the
+        // same emitted name. Fail closed (P1-04) instead of warning and
+        // silently keeping the first — the assembler must never publish
+        // an ambiguous closure map.
+        throw new Error(
+          `Ambiguous emitted closure symbol ${mangled}: both ${fqcn} (${map[fqcn]}) and an earlier original ` +
+            `mapping to ${existing} claim this destination (C1 collision). Refusing to enrich the closure classmap.`,
+        );
       }
       continue;
     }
@@ -1069,6 +1176,72 @@ export async function inlineWpdevClosure({
     if (fs.existsSync(srcPath)) {
       const destPath = path.join(targetDir, relFile);
       await safeCopyFile(srcPath, destPath);
+    }
+  }
+
+  // Copy selected dependency trees wholesale (P1-04). The generic modules
+  // walk skips `dependencies/` entirely, so without this the closure could
+  // only reach the handful of explicitly listed BerlinDB/PSR-Log files —
+  // and the closure classmap skipped the directory too, leaving the
+  // loader's BerlinDB legacy fallback consulting an empty map. A tree is
+  // required when the provider's own dependencies manifest declares it or
+  // when its package directory is present; a required-but-missing tree
+  // fails closed instead of shipping a closure with a dangling edge.
+  const REQUIRED_DEPENDENCY_TREES = [
+    "modules/core/dependencies/berlindb/core/src",
+    "modules/core/dependencies/psr/log/src",
+    "modules/core/dependencies/rakit/validation/src",
+  ];
+  const declaredDepRoots = new Set();
+  try {
+    const depManifestPath = path.join(wpdevPluginDir, "modules/core/dependencies/manifest.php");
+    if (fs.existsSync(depManifestPath)) {
+      const depManifestPhp = await readFile(depManifestPath, "utf8");
+      for (const m of depManifestPhp.matchAll(/__DIR__\s*\.\s*'([^']+)'/g)) {
+        declaredDepRoots.add(m[1].replace(/^\//, ""));
+      }
+    }
+  } catch {
+    // The manifest is advisory for requirement detection; directory
+    // presence below still decides, and the assembler preflight is
+    // fail-closed for the provider itself.
+  }
+  const DEP_COPY_SKIP_DIRS = new Set(["tests", "unit-tests", "docs", "examples", "node_modules", ".git", "vendor"]);
+  async function copyDependencyTree(relDir) {
+    const srcDir = path.join(wpdevPluginDir, relDir);
+    async function walk(cur) {
+      const entries = await readdir(cur, { withFileTypes: true });
+      entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+      for (const entry of entries) {
+        if (entry.name.startsWith(".") || entry.name === "Thumbs.db") continue;
+        const srcPath = path.join(cur, entry.name);
+        if (entry.isDirectory()) {
+          if (DEP_COPY_SKIP_DIRS.has(entry.name.toLowerCase())) continue;
+          await walk(srcPath);
+        } else if (entry.isFile()) {
+          const rel = path.relative(wpdevPluginDir, srcPath).replace(/\\/g, "/");
+          await safeCopyFile(srcPath, path.join(targetDir, rel));
+        }
+      }
+    }
+    await walk(srcDir);
+  }
+  for (const relDir of REQUIRED_DEPENDENCY_TREES) {
+    const srcDir = path.join(wpdevPluginDir, relDir);
+    if (fs.existsSync(srcDir)) {
+      await copyDependencyTree(relDir);
+      continue;
+    }
+    const depRel = relDir.slice("modules/core/dependencies/".length);
+    const declared =
+      declaredDepRoots.has(depRel) ||
+      [...declaredDepRoots].some((r) => depRel.startsWith(r + "/") || r.startsWith(depRel + "/"));
+    const parentPresent = fs.existsSync(path.join(wpdevPluginDir, path.dirname(relDir)));
+    if (declared || parentPresent) {
+      throw new Error(
+        `Required framework dependency tree missing for consumer '${consumer}': ${relDir} (provider '${wpdevPluginDir}'). ` +
+          "The inlined closure references this dependency; refusing to ship an artifact whose autoload edge dangles.",
+      );
     }
   }
 

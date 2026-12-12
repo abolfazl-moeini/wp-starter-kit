@@ -30,7 +30,7 @@ import {
 } from "./inline-wpdev-closure.mjs";
 import { purgeDevelopmentTree, getRsyncExcludeArgs } from "./dev-purge-policy.mjs";
 import { validateClassCompleteness } from "./class-completeness-gate.mjs";
-import { createCanonicalZip, generateArtifactManifest, normalizeStagingTree, readZipEntries, verifyZipAgainstManifest } from "./canonical-artifact-manifest.mjs";
+import { collectCanonicalFiles, createCanonicalZip, generateArtifactManifest, normalizeStagingTree, readZipEntries, verifyZipAgainstManifest } from "./canonical-artifact-manifest.mjs";
 import { verifyProfileSArtifact } from "./verify-profile-s-artifact.mjs";
 import { resolveConsumerSource, TARGET_REGISTRY } from "./target-registry.mjs";
 import {
@@ -39,6 +39,7 @@ import {
 } from "./module-loader-coexistence-gate.mjs";
 import {
   assertEligibilityAllowsObfuscation,
+  assertProfileSScopingProvable,
   assertRequiredBuildTools,
   assertSymbolMapHasNoCollisions,
   assertTransformerProvenanceDeclared,
@@ -48,6 +49,7 @@ import {
   parseClosedProfileFlags,
   parseTransformerBatchLog,
   requireRectorForProfileS,
+  buildTargetPhpEvidence,
   resolveAndValidateTargetPhpInterpreter,
   secureUnlinkSymbolMap,
   validatePhpSyntaxTree,
@@ -58,7 +60,13 @@ import {
   sanitizeComposerClassmap,
 } from "./composer-classmap-isolation.mjs";
 import { resolveContentRoot } from "./resolve-content-root.mjs";
-import { createBuildPlan, resolveArtifactZipName, validateBuildPlan } from "./build-plan.mjs";
+import {
+  createBuildPlan,
+  deriveResolvedProfile,
+  deriveTransformPolicy,
+  resolveArtifactZipName,
+  validateBuildPlan,
+} from "./build-plan.mjs";
 
 const execFileAsync = promisify(execFile);
 const scriptDir = path.dirname(fileURLToPath(import.meta.url));
@@ -192,6 +200,10 @@ export async function assembleProfileSCandidate(options = {}) {
         emitDistDir: options.emitDistDir ?? true,
         phpBin: options.phpBin,
         enforceTargetPhp: options.enforceTargetPhp,
+        frameworkFlatten: options.frameworkFlatten,
+        frameworkStrip: options.frameworkStrip,
+        frameworkMangle: options.frameworkMangle,
+        stripComments: options.stripComments,
       }
     : parseAssembleCli(options.argv || process.argv);
   const {
@@ -221,6 +233,12 @@ export async function assembleProfileSCandidate(options = {}) {
     contentRoot,
     pluginsDir: pluginsDirArg,
     frameworkProvider: options.frameworkProvider || parsed.frameworkProvider,
+    frameworkFlatten: parsed.frameworkFlatten,
+    frameworkStrip: parsed.frameworkStrip,
+    frameworkMangle: parsed.frameworkMangle,
+    stripComments: parsed.stripComments,
+    phpBin: parsed.phpBin,
+    enforceTargetPhp: parsed.enforceTargetPhp,
     frozenClasses: options.frozenClasses,
     frozenFunctions: options.frozenFunctions,
     frozenConstants: options.frozenConstants,
@@ -230,14 +248,32 @@ export async function assembleProfileSCandidate(options = {}) {
     gettextDomains: options.gettextDomains,
     reflectionCallbacks: options.reflectionCallbacks,
   });
+
+  // A prebuilt plan and individual options must never silently diverge
+  // (P1-03): when a caller supplies both, capability/target disagreements
+  // are a hard error instead of whichever value happens to be read later.
+  // skipZip remains an OR-merge (documented directory-only override).
+  if (options.buildPlan) {
+    const planOptionChecks = [
+      ["inlineFramework", options.inlineFramework, buildPlan.capabilities.inlineFramework],
+      ["spaghetti", options.spaghetti, buildPlan.capabilities.spaghetti],
+      ["obfuscate", options.obfuscate, buildPlan.capabilities.obfuscate],
+      ["targetPhp", options.targetPhp || options.phpTarget, buildPlan.targetPhp],
+    ];
+    for (const [field, optionValue, planValue] of planOptionChecks) {
+      if (optionValue !== undefined && optionValue !== null && String(optionValue) !== String(planValue)) {
+        throw new Error(
+          `Conflicting assemble options: '${field}'=${optionValue} disagrees with buildPlan ${field}=${planValue}. ` +
+            "Pass either a buildPlan or individual options, not contradictory values for both.",
+        );
+      }
+    }
+  }
+
   const isObfuscate = buildPlan.capabilities.obfuscate;
-  const profile = buildPlan.capabilities.inlineFramework
-    && buildPlan.capabilities.spaghetti
-    && buildPlan.capabilities.obfuscate
-    ? "s"
-    : (buildPlan.capabilities.inlineFramework && !buildPlan.capabilities.spaghetti && !buildPlan.capabilities.obfuscate
-      ? "clean"
-      : (buildPlan.artifactIdentity?.capabilityTag || "custom"));
+  // Single shared profile derivation (P1-03): assembler, manifest writer,
+  // and validator all consume deriveResolvedProfile over the same tuple.
+  const profile = deriveResolvedProfile(buildPlan.capabilities);
   const skipZip = Boolean(buildPlan.skipZip || parsed.skipZip || options.skipZip);
   const signal = options.signal;
   const exec = (file, args, extra = {}) => execFileAsync(file, args, signal ? { ...extra, signal } : extra);
@@ -376,6 +412,21 @@ export async function assembleProfileSCandidate(options = {}) {
       }
     }
 
+    // Strauss contract (P2-01): explicitly configured scoping packages
+    // must be provably prefixed in the source tree (already-prefixed
+    // input) before any staging mutation is published. Profile S has no
+    // scoping stage of its own, so an unproven configuration stops here.
+    const scopingProof = await assertProfileSScopingProvable({
+      composerModel: sourceComposerModel,
+      sourceDir: devDir,
+      phpBin: targetInterpreter.bin,
+    });
+    if (scopingProof.checked) {
+      console.log(
+        `==> Strauss scoping proven for [${scopingProof.packages.join(", ")}] via ${scopingProof.probedSymbols.length} prefixed symbol probe(s)`,
+      );
+    }
+
     console.log("==> 3. Purging development documents (.md, dev configs) while preserving LICENSE/NOTICE...");
     await purgeDevelopmentTree(stagingPlugin, consumer);
 
@@ -402,6 +453,9 @@ export async function assembleProfileSCandidate(options = {}) {
       });
       if (inlined.inlinedFiles > 0) {
         console.log(`==> Inlined ${inlined.inlinedFiles} WPDev framework files into self-contained staging tree!`);
+      }
+      for (const warning of inlined.closureClassmapWarnings || []) {
+        console.log(`==> closure-classmap warning: ${warning}`);
       }
     } else {
       console.log("==> 3b. Skipping framework inlining (inlineFramework=false)");
@@ -465,12 +519,16 @@ export async function assembleProfileSCandidate(options = {}) {
       const transformerScript = path.join(scriptDir, "plan3/transformer.php");
       const mapFile = path.join(stagingRoot, "symbol-map.json");
       const seed = `profile-s-${consumer}-seed`;
-      const flattenFlag = buildPlan.capabilities.spaghetti ? "--flatten=1" : "--flatten=0";
-      const mangleFlag = buildPlan.capabilities.obfuscate ? "--mangle=1" : "--mangle=0";
-      const stripFlag = buildPlan.capabilities.obfuscate ? "--strip-comments=1" : "--strip-comments=0";
-      const fwFlattenFlag = (buildPlan.capabilities.inlineFramework && buildPlan.capabilities.obfuscate) ? "--framework-flatten=1" : "--framework-flatten=0";
-      const fwStripFlag = buildPlan.capabilities.inlineFramework ? "--framework-strip=1" : "--framework-strip=0";
-      const fwMangleFlag = buildPlan.capabilities.obfuscate ? "--framework-mangle=1" : "--framework-mangle=0";
+      // One effective policy (P1-03): every flag below derives from the
+      // plan via deriveTransformPolicy and the identical array feeds
+      // --dump-map and --batch, so execution cannot diverge from the plan.
+      const transformPolicy = deriveTransformPolicy(buildPlan.capabilities);
+      const flattenFlag = transformPolicy.flatten ? "--flatten=1" : "--flatten=0";
+      const mangleFlag = transformPolicy.mangle ? "--mangle=1" : "--mangle=0";
+      const stripFlag = transformPolicy.stripComments ? "--strip-comments=1" : "--strip-comments=0";
+      const fwFlattenFlag = transformPolicy.frameworkFlatten ? "--framework-flatten=1" : "--framework-flatten=0";
+      const fwStripFlag = transformPolicy.frameworkStrip ? "--framework-strip=1" : "--framework-strip=0";
+      const fwMangleFlag = transformPolicy.frameworkMangle ? "--framework-mangle=1" : "--framework-mangle=0";
 
       await exec("php", [
         "-d",
@@ -808,12 +866,68 @@ export async function assembleProfileSCandidate(options = {}) {
 
     const manifestProfile = profile === "s" ? "Profile S" : (profile === "clean" ? "clean" : String(buildPlan.artifactIdentity.capabilityTag));
     console.log(`==> 7. Generating canonical artifact manifest (profile: ${manifestProfile})...`);
-    const resolvedProfile = profile === "s" ? "s" : (profile === "spaghetti" || profile === "standalone-spaghetti" ? "standalone-spaghetti" : (profile === "clean" ? "clean" : String(profile)));
+    const resolvedProfile = deriveResolvedProfile(buildPlan.capabilities);
+    // Exact-target evidence bound into the manifest (P1-05): the artifact
+    // records the target it was built for and whether the syntax/runtime
+    // gates actually ran on an interpreter of that version. Host-only
+    // evidence is explicit, never silently promoted to exact-target proof.
+    const targetEvidence = await buildTargetPhpEvidence({
+      targetPhp: buildPlan.targetPhp,
+      phpBin: targetInterpreter.bin,
+      enforceTargetPhp,
+    });
+
+    // Embedded serving-runtime build identity (P1-02). The identity is a
+    // PHP literal generated BEFORE packaging, derived from the canonical
+    // file digest of everything except the identity file itself, plus the
+    // consumer slug. It is stable across rebuilds with identical inputs
+    // and changes whenever shipped contents change. Deployment probes read
+    // it by executing the deployed file in the web SAPI — stale OPcache
+    // bytecode reports the previous identity, which is exactly the failure
+    // this contract exists to detect. Never hash the ZIP into this file
+    // (self-referential) and never derive the probe response from the
+    // on-disk manifest alone.
+    const preIdentityFiles = (await collectCanonicalFiles(stagingPlugin)).filter(
+      (f) => f.path !== "build-identity.php"
+    );
+    const preIdentityDigest = crypto
+      .createHash("sha256")
+      .update(preIdentityFiles.map((f) => `${f.path}:${f.sha256}:${f.size}`).join("\n"))
+      .digest("hex");
+    const runtimeBuildId = `build-${artifactRootName}-${preIdentityDigest.slice(0, 16)}`;
+    // NOTE: no comments in the generated file — Profile S strips comments
+    // before this file is written, and the artifact verifier would
+    // (correctly) reject a post-transform DocBlock as unstripped.
+    const buildIdentityPhp = [
+      "<?php",
+      `$wpdevBuildIdentity = [`,
+      `    'build_id' => ${JSON.stringify(runtimeBuildId)},`,
+      `    'consumer' => ${JSON.stringify(artifactRootName)},`,
+      `    'profile' => ${JSON.stringify(manifestProfile)},`,
+      `];`,
+      `if (PHP_SAPI !== 'cli'`,
+      `    && isset($_SERVER['SCRIPT_FILENAME'])`,
+      `    && realpath((string) $_SERVER['SCRIPT_FILENAME']) === __FILE__`,
+      `    && isset($_GET['wpdev_build_identity'])`,
+      `) {`,
+      `    http_response_code(200);`,
+      `    header('Content-Type: application/json');`,
+      `    echo json_encode($wpdevBuildIdentity + ['ready' => true]);`,
+      `    exit;`,
+      `}`,
+      `return $wpdevBuildIdentity;`,
+      "",
+    ].join("\n");
+    await writeFile(path.join(stagingPlugin, "build-identity.php"), buildIdentityPhp, "utf8");
+    console.log(`==> Embedded serving-runtime build identity: ${runtimeBuildId}`);
+
     const artifactManifest = await generateArtifactManifest({
       rootDir: stagingPlugin,
       consumer: artifactRootName,
       profile: manifestProfile,
-      toolchain,
+      buildId: runtimeBuildId,
+      phpTarget: `${buildPlan.targetPhp}+`,
+      toolchain: { ...toolchain, targetEvidence },
       transformerProvenance: {
         engine: "php-plan3",
         astTransformer: "plan3/transformer.php",
@@ -825,6 +939,7 @@ export async function assembleProfileSCandidate(options = {}) {
       dynamicEdges,
       capabilities: buildPlan.capabilities,
       planFingerprint: buildPlan.artifactIdentity.fingerprint,
+      capabilityTag: buildPlan.artifactIdentity.capabilityTag,
     });
     console.log(`==> Artifact manifest generated: ${artifactManifest.files.length} production files (digest: ${artifactManifest.manifestDigest})`);
 
@@ -857,6 +972,10 @@ export async function assembleProfileSCandidate(options = {}) {
       zipPath: stagedCandidateZip,
       consumer: artifactRootName,
       profile,
+      // The verifier derives its expectations from the same plan tuple the
+      // transformer executed (P1-03) instead of falling back to profile-name
+      // inference, which passed vacuously for non-"s" obfuscating tuples.
+      capabilities: buildPlan.capabilities,
       stripComments: buildPlan.capabilities.stripComments,
       inlineFramework: buildPlan.capabilities.inlineFramework,
       obfuscate: buildPlan.capabilities.obfuscate,
@@ -971,6 +1090,7 @@ export async function assembleProfileSCandidate(options = {}) {
 
     const result = {
       consumer,
+      buildId: runtimeBuildId,
       profile: manifestProfile,
       resolvedProfile: profile,
       obfuscate: isObfuscate,
@@ -978,6 +1098,7 @@ export async function assembleProfileSCandidate(options = {}) {
       planFingerprint: buildPlan.artifactIdentity.fingerprint,
       toolchain,
       targetPhp: buildPlan.targetPhp,
+      targetEvidence,
       stage: "feasibility-prototype",
       inputProfileAZipSha256: baselineSha,
       sourceBaselineSha256: baselineSha,
@@ -994,6 +1115,11 @@ export async function assembleProfileSCandidate(options = {}) {
         harnessStatus,
         artifactAudit: artifactAuditStatus,
         auditedZipSha256: zipSha256,
+        runtimeIdentity: {
+          buildId: runtimeBuildId,
+          file: "build-identity.php",
+          probeQuery: "wpdev_build_identity=1",
+        },
       },
       status: "experimental-candidate-assembled",
     };
@@ -1004,7 +1130,11 @@ export async function assembleProfileSCandidate(options = {}) {
     if (typeof stagingPlugin === "string") {
       await secureUnlinkSymbolMap(path.join(stagingPlugin, "symbol-map.json"));
     }
-    await rm(stagingRoot, { recursive: true, force: true });
+    if (process.env.WPDEV_KEEP_STAGING === "1") {
+      console.log(`==> Staging retained for inspection: ${stagingRoot}`);
+    } else {
+      await rm(stagingRoot, { recursive: true, force: true });
+    }
   }
 }
 

@@ -7,6 +7,7 @@
 
 import { execFile } from "node:child_process";
 import fs from "node:fs";
+import { fileURLToPath } from "node:url";
 import { rm } from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -70,6 +71,10 @@ export function parseClosedProfileFlags(argv = []) {
   let targetPhp;
   let phpBin;
   let enforceTargetPhp;
+  let frameworkFlatten;
+  let frameworkStrip;
+  let frameworkMangle;
+  let stripComments;
   let sawObfuscateFlag = false;
 
   for (let i = 0; i < argv.length; i++) {
@@ -126,6 +131,17 @@ export function parseClosedProfileFlags(argv = []) {
       enforceTargetPhp = false;
       continue;
     }
+    // Effective-stage overrides (P1-03): carried into the BuildPlan so the
+    // central pipeline, the assembler CLI, and direct API callers share one
+    // policy derivation instead of re-deriving flags per entry point.
+    if (arg === "--framework-flatten") { frameworkFlatten = true; continue; }
+    if (arg === "--no-framework-flatten") { frameworkFlatten = false; continue; }
+    if (arg === "--framework-strip") { frameworkStrip = true; continue; }
+    if (arg === "--no-framework-strip") { frameworkStrip = false; continue; }
+    if (arg === "--framework-mangle") { frameworkMangle = true; continue; }
+    if (arg === "--no-framework-mangle") { frameworkMangle = false; continue; }
+    if (arg === "--strip-comments") { stripComments = true; continue; }
+    if (arg === "--no-strip-comments") { stripComments = false; continue; }
     if (arg === "--profile") {
       const next = argv[i + 1];
       if (!next || next.startsWith("--")) {
@@ -186,6 +202,10 @@ export function parseClosedProfileFlags(argv = []) {
       targetPhp,
       phpBin,
       enforceTargetPhp,
+      frameworkFlatten,
+      frameworkStrip,
+      frameworkMangle,
+      stripComments,
     };
   }
 
@@ -201,6 +221,10 @@ export function parseClosedProfileFlags(argv = []) {
     targetPhp,
     phpBin,
     enforceTargetPhp,
+    frameworkFlatten,
+    frameworkStrip,
+    frameworkMangle,
+    stripComments,
   };
 }
 
@@ -649,6 +673,19 @@ export async function collectToolchainEvidence({ rectorBin = null } = {}) {
     }
   }
   evidence.go = await collectGoProvenance();
+  // Release evidence (P2-03): bind the artifact to the exact kit revision
+  // that built it. Best-effort outside a git checkout ("unknown"/null),
+  // never a build failure — provenance, not a gate.
+  try {
+    const kitRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
+    const { stdout: head } = await execFileAsync("git", ["-C", kitRoot, "rev-parse", "HEAD"]);
+    evidence.kitRevision = String(head || "").trim() || "unknown";
+    const { stdout: statusOut } = await execFileAsync("git", ["-C", kitRoot, "status", "--porcelain=v1"]);
+    evidence.kitDirty = String(statusOut || "").trim().length > 0;
+  } catch {
+    evidence.kitRevision = "unknown";
+    evidence.kitDirty = null;
+  }
   return evidence;
 }
 
@@ -801,6 +838,241 @@ export async function resolveAndValidateTargetPhpInterpreter({
     version: actualVersion,
     isExactTarget: matchesTarget,
   };
+}
+
+/**
+ * Build the exact-target evidence record for one invocation (P1-05).
+ * Resolves the interpreter through the shared resolver (which throws on
+ * enforcement mismatch, so callers fail before accepting cached artifacts)
+ * and binds version + binary identity + verification mode. The evidence
+ * carries no absolute workstation path: `binDigest` is the content hash of
+ * the resolved binary file, usable for cache comparison anywhere.
+ */
+export async function buildTargetPhpEvidence({
+  targetPhp = "7.4",
+  phpBin,
+  enforceTargetPhp = false,
+} = {}) {
+  const interpreter = await resolveAndValidateTargetPhpInterpreter({
+    targetPhp,
+    phpBin,
+    enforceTarget: Boolean(enforceTargetPhp),
+  });
+
+  let binDigest = null;
+  try {
+    let binPath = interpreter.bin;
+    if (!binPath.includes("/")) {
+      const { stdout } = await execFileAsync(process.platform === "win32" ? "where" : "which", [binPath]);
+      binPath = String(stdout || "").trim().split("\n")[0].trim() || binPath;
+    }
+    binDigest = await sha256File(binPath);
+  } catch {
+    binDigest = null;
+  }
+
+  return {
+    targetPhp,
+    resolvedVersion: interpreter.version,
+    isExactTarget: Boolean(interpreter.isExactTarget),
+    enforceTargetPhp: Boolean(enforceTargetPhp),
+    verificationMode: interpreter.isExactTarget ? "exact-target" : "host-only",
+    binDigest,
+  };
+}
+
+/** First declared class-like FQCN in one PHP file (best-effort static scan). */
+function firstDeclaredFqcnInFile(filePath) {
+  let text;
+  try {
+    text = fs.readFileSync(filePath, "utf8");
+  } catch {
+    return null;
+  }
+  const nsMatch = text.match(/(?:^|[;{}]|<\?php)\s*namespace\s+\\?([A-Za-z0-9_\\]+)\s*;/m);
+  const declMatch = text.match(/(?:^|[;{}]|<\?php)\s*(?:abstract\s+|final\s+|readonly\s+)*(?:class|interface|trait|enum)\s+([A-Za-z_]\w*)/m);
+  if (!declMatch) return null;
+  const ns = nsMatch ? nsMatch[1].replace(/^\\+/, "") : "";
+  return ns ? `${ns}\\${declMatch[1]}` : declMatch[1];
+}
+
+/** Whether one PHP file declares the exact FQCN (single unbracketed namespace assumed). */
+function fileDeclaresFqcn(filePath, fqcn) {
+  let text;
+  try {
+    text = fs.readFileSync(filePath, "utf8");
+  } catch {
+    return false;
+  }
+  const target = fqcn.replace(/^\\+/, "").toLowerCase();
+  const sep = target.lastIndexOf("\\");
+  const shortName = sep === -1 ? target : target.slice(sep + 1);
+  const expectedNs = sep === -1 ? "" : target.slice(0, sep);
+  const nsMatch = text.match(/(?:^|[;{}]|<\?php)\s*namespace\s+\\?([A-Za-z0-9_\\]+)\s*;/m);
+  const actualNs = nsMatch ? nsMatch[1].replace(/^\\+/, "").toLowerCase() : "";
+  if (actualNs !== expectedNs) return false;
+  const declRe = /(?:^|[;{}]|<\?php)\s*(?:abstract\s+|final\s+|readonly\s+)*(?:class|interface|trait|enum)\s+([A-Za-z_]\w*)/gm;
+  let m;
+  while ((m = declRe.exec(text)) !== null) {
+    if (m[1].toLowerCase() === shortName) return true;
+  }
+  return false;
+}
+
+/**
+ * Strauss scoping contract for Profile S (P2-01).
+ *
+ * Profile S stages the preinstalled vendor tree and regenerates Composer
+ * maps, but it has no scoping stage of its own. An explicitly configured
+ * Strauss package list therefore cannot be taken on faith: either the
+ * candidate arrives already prefixed and the proof below succeeds, or the
+ * build stops before publication naming the packages and the supported
+ * next step (Profile A). An empty/absent list is valid and untouched.
+ *
+ * Proof for already-prefixed inputs (all required):
+ *  1. `namespace_prefix` and `<target_directory>/autoload.php` exist;
+ *  2. every configured package is present in vendor/composer/installed.json
+ *     (identity);
+ *  3. effective autoload: one sampled prefixed symbol per package is a key
+ *     in the generated Strauss classmap whose mapped file exists and
+ *     declares that exact symbol (or, when no classmap file exists, the
+ *     symbol resolves in a fresh process loading only the prefixed
+ *     autoloader).
+ */
+export async function assertProfileSScopingProvable({ composerModel, sourceDir, phpBin = "php" } = {}) {
+  const strauss = composerModel?.extra?.strauss;
+  const packages = Array.isArray(strauss?.packages) ? strauss.packages.filter((p) => typeof p === "string" && p.trim()) : [];
+  if (packages.length === 0) {
+    return { checked: false, packages: [] };
+  }
+  const targetDirName = strauss.target_directory || "vendor-prefixed";
+  const namespacePrefix = typeof strauss.namespace_prefix === "string" ? strauss.namespace_prefix.replace(/^\\+|\\+$/g, "") : "";
+  const fail = (reason) => {
+    throw new Error(
+      `Profile S cannot prove Strauss scoping for package(s) [${packages.join(", ")}]: ${reason}. ` +
+        "Supported next steps: build with Profile A (locked composer install + Strauss prefixing), " +
+        "ship an already-prefixed vendor tree that passes this proof, or remove the packages from extra.strauss.packages if they need no prefixing.",
+    );
+  };
+
+  if (!namespacePrefix) fail(`namespace_prefix is not configured (target '${targetDirName}/')`);
+  const prefixAutoload = path.join(sourceDir, targetDirName, "autoload.php");
+  if (!fs.existsSync(prefixAutoload)) {
+    fail(`'${targetDirName}/autoload.php' is not present in the source tree (no already-prefixed input to prove)`);
+  }
+
+  let installed = null;
+  try {
+    installed = JSON.parse(fs.readFileSync(path.join(sourceDir, "vendor/composer/installed.json"), "utf8"));
+  } catch {
+    installed = null;
+  }
+  const installedPackages = Array.isArray(installed) ? installed : installed?.packages;
+  if (!Array.isArray(installedPackages)) {
+    fail("vendor/composer/installed.json is missing or unreadable (package identity cannot be proven)");
+  }
+
+  const sampleOriginalFqcn = (pkgEntry) => {
+    const pkgDir = path.join(sourceDir, "vendor", pkgEntry.name);
+    if (!fs.existsSync(pkgDir)) return null;
+    const skipDirs = new Set(["tests", "test", "docs", "examples", "example", "vendor", "node_modules"]);
+    let visited = 0;
+    const stack = [pkgDir];
+    while (stack.length > 0 && visited < 400) {
+      const dir = stack.pop();
+      let entries;
+      try {
+        entries = fs.readdirSync(dir, { withFileTypes: true });
+      } catch {
+        continue;
+      }
+      entries.sort((a, b) => (a.name < b.name ? -1 : 1));
+      for (const entry of entries) {
+        const full = path.join(dir, entry.name);
+        if (entry.isDirectory()) {
+          if (!skipDirs.has(entry.name.toLowerCase())) stack.push(full);
+          continue;
+        }
+        if (!entry.isFile() || !entry.name.endsWith(".php") || visited >= 400) continue;
+        visited++;
+        const declared = firstDeclaredFqcnInFile(full);
+        if (declared) return declared;
+      }
+    }
+    return null;
+  };
+
+  // Prefixed symbol derivation mirrors Strauss: namespaced originals get
+  // `<namespace_prefix>\<Original>`, global originals get the classmap
+  // prefix join (`<classmap_prefix><Original>`, e.g. WpdevVendor_TCPDF).
+  const classmapPrefix =
+    typeof strauss.classmap_prefix === "string" && strauss.classmap_prefix
+      ? strauss.classmap_prefix
+      : `${namespacePrefix}_`;
+  const probes = [];
+  for (const pkg of packages) {
+    const entry = installedPackages.find((p) => p.name === pkg);
+    if (!entry) fail(`package '${pkg}' is not present in vendor/composer/installed.json (identity unproven)`);
+    const original = sampleOriginalFqcn(entry);
+    if (!original) fail(`package '${pkg}' has no discoverable declared symbol to prove prefixing against`);
+    probes.push(original.includes("\\") ? `${namespacePrefix}\\${original}` : `${classmapPrefix}${original}`);
+  }
+
+  // Primary proof: the generated Strauss classmap is what the prefixed
+  // autoloader actually consults. Each sampled prefixed symbol must be a
+  // classmap key whose mapped file exists and declares that exact symbol.
+  // (A fresh-process class_exists probe is brittle here: legitimately
+  // prefixed classes may extend symbols from sibling prefixed packages,
+  // and executing their files proves nothing about the classmap wiring.)
+  const classmapPath = path.join(path.dirname(prefixAutoload), "autoload-classmap.php");
+  if (fs.existsSync(classmapPath)) {
+    const classmapPhp = fs.readFileSync(classmapPath, "utf8");
+    const classmap = new Map();
+    const pairRe = /'((?:[^'\\]|\\.)*)'\s*=>\s*\$[A-Za-z_]\w*\s*\.\s*'([^']+)'/g;
+    let pm;
+    while ((pm = pairRe.exec(classmapPhp)) !== null) {
+      classmap.set(pm[1].replace(/\\([\\'])/g, "$1").toLowerCase(), pm[2].replace(/^\/+/, ""));
+    }
+    if (classmap.size === 0) {
+      fail(`'${targetDirName}/autoload-classmap.php' carries no readable classmap entries`);
+    }
+    const targetRoot = path.dirname(prefixAutoload);
+    for (const fqcn of probes) {
+      const rel = classmap.get(fqcn.toLowerCase());
+      if (!rel) {
+        fail(`prefixed symbol '${fqcn}' is absent from '${targetDirName}/autoload-classmap.php' (loader cannot resolve it)`);
+      }
+      const mappedFile = path.join(targetRoot, rel);
+      if (!fs.existsSync(mappedFile)) {
+        fail(`classmap entry for '${fqcn}' points at missing file '${rel}'`);
+      }
+      if (!fileDeclaresFqcn(mappedFile, fqcn)) {
+        fail(`mapped file '${rel}' does not declare '${fqcn}'`);
+      }
+    }
+    return { checked: true, packages, probedSymbols: probes, proof: "strauss-classmap" };
+  }
+
+  // Fallback proof (no Strauss classmap file): fresh-process resolution
+  // through the prefixed autoloader only.
+  const probeScript = [
+    `require ${JSON.stringify(prefixAutoload)};`,
+    `$bases = ${JSON.stringify(probes)};`,
+    `foreach ($bases as $f) { echo $f, '=', (class_exists($f) || interface_exists($f) || trait_exists($f) || enum_exists($f)) ? '1' : '0', "\\n"; }`,
+  ].join("\n");
+  let stdout = "";
+  try {
+    const res = await execFileAsync(phpBin, ["-r", probeScript], { timeout: 60000, maxBuffer: 4 * 1024 * 1024 });
+    stdout = String(res.stdout || "");
+  } catch (err) {
+    fail(`prefixed-autoload probe failed to execute (${err.message})`);
+  }
+  for (const fqcn of probes) {
+    if (!stdout.split("\n").includes(`${fqcn}=1`)) {
+      fail(`prefixed symbol '${fqcn}' does not resolve through '${targetDirName}/autoload.php' in a fresh process`);
+    }
+  }
+  return { checked: true, packages, probedSymbols: probes, proof: "fresh-process" };
 }
 
 export async function validatePhpSyntaxTree(

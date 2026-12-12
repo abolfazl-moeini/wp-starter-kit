@@ -86,3 +86,53 @@ test("aggregates blocked read-only gates without mutating the workspace", { skip
   }
 });
 
+
+test("P2-03: stale approved resolver evidence remains blocked (hermetic)", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "wpdev-gates-stale-"));
+  try {
+    const contentRootFixture = path.join(root, "wp-content");
+    const devDir = path.join(contentRootFixture, "plugins", "sample-profile-s-plugin", "dev");
+    await fs.promises.mkdir(devDir, { recursive: true });
+    const registry = path.join(root, "registry.json");
+    await writeFile(
+      registry,
+      JSON.stringify({
+        version: 1,
+        registryPurpose: "private-runtime-artifacts",
+        digestScheme: "sha256(sorted-posix-path\\0file-bytes\\0)",
+        artifacts: [],
+      }),
+    );
+    // Stale evidence: claims "approved" promotion while carrying no
+    // resolution proof and an open blocker. The gate must stay blocked —
+    // yesterday's approval shape cannot be replayed as current evidence.
+    await writeFile(
+      path.join(devDir, "template-resolver-contract.json"),
+      JSON.stringify({
+        schema: 1,
+        status: "approved",
+        buildInput: true,
+        source: { path: "src/View.php", expression: "resolve_template('x')", call: "resolve_template" },
+        evidence: { implementation: "src/View.php", tests: [] },
+        resolver: { rootPolicy: "theme", viewPolicy: "theme" },
+        failClosed: ["throw on unresolved"],
+        blockers: ["stale open blocker"],
+      }),
+    );
+
+    await assert.rejects(
+      execFileAsync(process.execPath, [script, contentRootFixture, "sample-profile-s-plugin", registry]),
+      (error) => {
+        const report = JSON.parse(error.stdout);
+        const gate = report.evidenceGates.find((g) => g.name === "template-resolver-contract");
+        assert.ok(gate, "template-resolver-contract gate must be reported");
+        assert.equal(gate.status, "blocked", "stale approved evidence must not pass as valid-review-evidence");
+        const failuresText = JSON.stringify(gate.report?.failures || report.failures || []);
+        assert.match(failuresText, /resolution evidence is required|blockers must be empty/);
+        return true;
+      },
+    );
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
