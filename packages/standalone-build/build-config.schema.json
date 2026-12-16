@@ -57,8 +57,8 @@
       "properties": {
         "buildProfile": {
           "type": "string",
-          "enum": ["standalone", "s"],
-          "description": "Build profile. \"standalone\" keeps namespaces intact; \"s\" is Profile S obfuscation."
+          "enum": ["standalone", "standalone-spaghetti", "spaghetti", "s"],
+          "description": "Build profile. \"standalone\" keeps namespaces intact; \"standalone-spaghetti\" / \"spaghetti\" flattens namespaces without symbol mangling; \"s\" is Profile S obfuscation."
         },
         "sourceDir": {
           "type": "string",

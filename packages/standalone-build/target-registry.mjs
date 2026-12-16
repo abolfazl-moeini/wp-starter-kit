@@ -8,6 +8,14 @@ export const SHARED_FRAMEWORK_ID = "wpdev";
 
 export const PROFILE_S = "s";
 export const STANDALONE_PROFILE = "standalone";
+export const STANDALONE_SPAGHETTI_PROFILE = "standalone-spaghetti";
+export const SPAGHETTI_PROFILE = "spaghetti";
+const ALLOWED_CONFIG_BUILD_PROFILES = new Set([
+  STANDALONE_PROFILE,
+  STANDALONE_SPAGHETTI_PROFILE,
+  SPAGHETTI_PROFILE,
+  PROFILE_S,
+]);
 
 // ---------------------------------------------------------------------------
 // Legacy static registry (Gate #2 purge): intentionally EMPTY and frozen.
@@ -198,8 +206,8 @@ export function validateBuildConfig(raw) {
           failInvalid(`targets['${slug}'] has unknown field '${key}'`);
         }
       }
-      if (target.buildProfile !== undefined && target.buildProfile !== "standalone" && target.buildProfile !== PROFILE_S) {
-        failInvalid(`targets['${slug}'].buildProfile must be "standalone" or "${PROFILE_S}"`);
+      if (target.buildProfile !== undefined && !ALLOWED_CONFIG_BUILD_PROFILES.has(target.buildProfile)) {
+        failInvalid(`targets['${slug}'].buildProfile must be one of: ${Array.from(ALLOWED_CONFIG_BUILD_PROFILES).join(", ")}`);
       }
       for (const field of ["sourceDir", "deployDir", "sharedFramework", "themeRelationship"]) {
         if (target[field] !== undefined && typeof target[field] !== "string") {
@@ -271,6 +279,7 @@ export function normalizeRegistryEntry(slug, raw) {
     publicCompatibilityPolicy: source.publicCompatibilityPolicy || "frozen-public-contracts",
     kind: source.kind || "standalone-plugin",
     buildProfile: source.buildProfile || STANDALONE_PROFILE,
+    functionPrefix: source.functionPrefix || null,
     requiredFqcns: Object.freeze([...(source.requiredFqcns || [])]),
   });
   assertSafeSegment(normalized.sourceDirectoryName, "sourceDirectoryName");
@@ -358,6 +367,22 @@ export async function resolveByConvention(contentRoot, consumer, pluginsDir = nu
   const bootstrapPath = path.join(sourceDir, entry.bootstrapFile);
   if (!fs.existsSync(bootstrapPath)) {
     return null;
+  }
+  const wpdevJsonPath = path.join(sourceDir, "wpdev.json");
+  if (fs.existsSync(wpdevJsonPath)) {
+    try {
+      const wpdevCfg = JSON.parse(fs.readFileSync(wpdevJsonPath, "utf-8"));
+      if (typeof wpdevCfg?.phpFunctionPrefix === "string" && /^[A-Za-z_][A-Za-z0-9_]*_$/.test(wpdevCfg.phpFunctionPrefix)) {
+        return {
+          entry: normalizeRegistryEntry(consumer, { functionPrefix: wpdevCfg.phpFunctionPrefix }),
+          sourceDir,
+          deployDir,
+          bootstrapFile: entry.bootstrapFile,
+        };
+      }
+    } catch {
+      /* ignore malformed wpdev.json */
+    }
   }
   return { entry, sourceDir, deployDir, bootstrapFile: entry.bootstrapFile };
 }

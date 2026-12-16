@@ -216,4 +216,16 @@ test("Release routing: every consumer declares a buildProfile and resolves fail-
     "s",
     "--profile=auto must route wpdev consumers to Profile S"
   );
+
+  const { registry: spaghettiRegistry } = await buildRegistryFromConfig({
+    contentRoot: "./wordpress/wp-content",
+    targets: {
+      "sample-spaghetti-plugin": { buildProfile: "standalone-spaghetti" },
+    },
+  });
+  assert.equal(
+    resolveReleaseProfile("sample-spaghetti-plugin", spaghettiRegistry["sample-spaghetti-plugin"], null),
+    "spaghetti",
+    "standalone-spaghetti in build.config.json must resolve to spaghetti without obfuscation"
+  );
 });
