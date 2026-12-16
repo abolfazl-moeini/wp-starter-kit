@@ -121,6 +121,12 @@ class Field_Type_Registry extends Registry_Base {
 	 */
 	public static function sanitize( $type, $value, array $field = array() ) {
 
+		if ( $value instanceof \Closure || ( is_object( $value ) && is_callable( $value ) ) ) {
+			$value = call_user_func( $value, $field );
+		} elseif ( is_string( $value ) && strncmp( $value, 'wpdev_get_', strlen( 'wpdev_get_' ) ) === 0 && is_callable( $value ) ) {
+			$value = call_user_func( $value, $field );
+		}
+
 		$type   = sanitize_key( $type );
 		$config = self::get( $type );
 
@@ -144,10 +150,13 @@ class Field_Type_Registry extends Registry_Base {
 			 * Closures / invokables keep ( $value, $field ) for type-specific rules.
 			 */
 			if ( is_string( $config['sanitize'] ) ) {
-				$value = call_user_func( $config['sanitize'], $value );
+				$val_arg = ( null === $value && in_array( $config['sanitize'], array( 'sanitize_email', 'esc_url_raw', 'wpdev_sanitize_url' ), true ) ) ? '' : $value;
+				$value   = call_user_func( $config['sanitize'], $val_arg );
 			} else {
 				$value = call_user_func( $config['sanitize'], $value, $field );
 			}
+		} elseif ( 'url' === $type && function_exists( 'wpdev_sanitize_url' ) ) {
+			$value = wpdev_sanitize_url( $value );
 		}
 
 		/**

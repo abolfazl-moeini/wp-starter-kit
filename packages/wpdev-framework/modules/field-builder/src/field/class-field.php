@@ -12,16 +12,6 @@ namespace WPDevFramework\UI;
 // Exit if accessed directly
 defined('ABSPATH') || exit;
 
-if ( ! function_exists( 'wpdev_string_to_bool' ) ) {
-	function wpdev_string_to_bool( $string ) {
-		if ( is_bool( $string ) ) {
-			return $string;
-		}
-		$str = strtolower( (string) $string );
-		return ( 'on' === $str || 'yes' === $str || '1' === $str || 'true' === $str || 1 === $string );
-	}
-}
-
 /**
  * Describes a field and contains helper functions for sanitization and validation.
  *
@@ -56,7 +46,14 @@ class Field implements \JsonSerializable {
 	public function __construct($id, $atts) {
 
 		$this->set_attributes($id, $atts);
-		if ( isset( $atts['value'] ) ) {
+
+		$is_lazy_value = isset( $atts['value'] ) && (
+			$atts['value'] instanceof \Closure
+			|| ( is_object( $atts['value'] ) && is_callable( $atts['value'] ) )
+			|| ( is_string( $atts['value'] ) && strncmp( $atts['value'], 'wpdev_get_', strlen( 'wpdev_get_' ) ) === 0 && is_callable( $atts['value'] ) )
+		);
+
+		if ( isset( $atts['value'] ) && ! $is_lazy_value ) {
 			$this->set_value( $atts['value'] );
 		}
 
@@ -103,6 +100,7 @@ class Field implements \JsonSerializable {
 			'dummy'             => false,
 			'disabled'          => false,
 			'capability'        => false,
+			'visible'           => true,
 			'edit'              => false,
 			'copy'              => false,
 			'validation'        => false,
@@ -127,6 +125,11 @@ class Field implements \JsonSerializable {
 		// Repeater fields default to sortable = true unless explicitly configured.
 		if ( isset( $this->atts['type'] ) && 'repeater' === $this->atts['type'] && ! isset( $atts['sortable'] ) ) {
 			$this->atts['sortable'] = true;
+		}
+
+		// WYSIWYG / wp_editor fields default to allow_html = true unless explicitly configured.
+		if ( isset( $this->atts['type'] ) && in_array( $this->atts['type'], array( 'wp_editor', 'wysiwyg' ), true ) && ! isset( $atts['allow_html'] ) ) {
+			$this->atts['allow_html'] = true;
 		}
 
 		if ( ! empty( $this->atts['safe_transport'] ) ) {
@@ -283,6 +286,11 @@ class Field implements \JsonSerializable {
 
 		if ( 'value' === $att ) {
 			if ( null !== $this->value ) {
+				if ( $this->value instanceof \Closure || ( is_object( $this->value ) && is_callable( $this->value ) ) ) {
+					$this->value = call_user_func( $this->value, $this );
+				} elseif ( is_string( $this->value ) && strncmp( $this->value, 'wpdev_get_', strlen( 'wpdev_get_' ) ) === 0 && is_callable( $this->value ) ) {
+					$this->value = call_user_func( $this->value, $this );
+				}
 				return $this->value;
 			}
 			if ( isset( $this->atts['value'] ) ) {
@@ -367,7 +375,13 @@ class Field implements \JsonSerializable {
 
 		if ($att === 'wrapper_classes' && is_a($this->form, '\\WPDevFramework\\UI\\Form')) {
 
-			return $this->form->field_wrapper_classes . ' ' . $this->atts['wrapper_classes'];
+			$base_wrapper_classes = $this->form->field_wrapper_classes;
+			$own_wrapper_classes  = (string) $this->atts['wrapper_classes'];
+			if ('' !== trim($own_wrapper_classes) && preg_match('/(?:^|\s)(?:[a-z]{2}:)?wpdev-(?:w-|col-)/', $own_wrapper_classes)) {
+				$base_wrapper_classes = trim((string) preg_replace('/\bwpdev-full\b/', '', $base_wrapper_classes));
+			} // end if;
+
+			return trim($base_wrapper_classes . ' ' . $own_wrapper_classes);
 
 		} // end if;
 
@@ -411,6 +425,7 @@ class Field implements \JsonSerializable {
 
 		$rules = array(
 			'text'           => 'sanitize_text_field',
+			'url'            => 'wpdev_sanitize_url',
 			'header'         => '__return_null',
 			'number'         => array($this, 'validate_number_field'),
 			'wp_editor'      => array($this, 'validate_textarea_field'),
@@ -435,6 +450,9 @@ class Field implements \JsonSerializable {
 	public function get_value() {
 
 		if ( null !== $this->value ) {
+			if ( $this->value instanceof \Closure || ( is_object( $this->value ) && is_callable( $this->value ) ) ) {
+				return call_user_func( $this->value, $this );
+			}
 			return $this->value;
 		}
 
@@ -455,6 +473,12 @@ class Field implements \JsonSerializable {
 	 */
 	public function set_value($value) {
 
+		if ( $value instanceof \Closure || ( is_object( $value ) && is_callable( $value ) ) ) {
+			$value = call_user_func( $value, $this );
+		} elseif ( is_string( $value ) && strncmp( $value, 'wpdev_get_', strlen( 'wpdev_get_' ) ) === 0 && is_callable( $value ) ) {
+			$value = call_user_func( $value, $this );
+		}
+
 		$this->value = $value;
 
 		if (!$this->raw) {
@@ -474,6 +498,21 @@ class Field implements \JsonSerializable {
 	 * @return void
 	 */
 	public function sanitize() {
+
+		if ( null === $this->value && isset( $this->atts['value'] ) ) {
+			$val = $this->atts['value'];
+			if ( $val instanceof \Closure || ( is_object( $val ) && is_callable( $val ) ) ) {
+				$this->value = call_user_func( $val, $this );
+			} elseif ( is_string( $val ) && strncmp( $val, 'wpdev_get_', strlen( 'wpdev_get_' ) ) === 0 && is_callable( $val ) ) {
+				$this->value = call_user_func( $val, $this );
+			} else {
+				$this->value = $val;
+			}
+		} elseif ( $this->value instanceof \Closure || ( is_object( $this->value ) && is_callable( $this->value ) ) ) {
+			$this->value = call_user_func( $this->value, $this );
+		} elseif ( is_string( $this->value ) && strncmp( $this->value, 'wpdev_get_', strlen( 'wpdev_get_' ) ) === 0 && is_callable( $this->value ) ) {
+			$this->value = call_user_func( $this->value, $this );
+		}
 
 		$custom_callback = null;
 		if ( isset( $this->atts['save_callback'] ) && is_callable( $this->atts['save_callback'] ) ) {

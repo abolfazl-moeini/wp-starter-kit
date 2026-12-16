@@ -414,8 +414,13 @@ class Advanced_Fields_Registry {
 		if ( 'email' === $type && function_exists( 'sanitize_email' ) ) {
 			return sanitize_email( $value );
 		}
-		if ( 'url' === $type && function_exists( 'esc_url_raw' ) ) {
-			return (string) esc_url_raw( $value );
+		if ( 'url' === $type ) {
+			if ( function_exists( 'wpdev_sanitize_url' ) ) {
+				return wpdev_sanitize_url( $value );
+			}
+			if ( function_exists( 'esc_url_raw' ) ) {
+				return (string) esc_url_raw( trim( $value ) );
+			}
 		}
 		if ( 'number' === $type ) {
 			return is_numeric( $value ) ? 0 + $value : '';

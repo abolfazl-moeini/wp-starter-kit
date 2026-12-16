@@ -31,6 +31,8 @@ require_once __DIR__ . '/src/class-field-relationship.php';
 require_once __DIR__ . '/src/class-advanced-fields-registry.php';
 require_once __DIR__ . '/src/functions/advanced-fields.php';
 require_once __DIR__ . '/src/class-meta-store.php';
+require_once __DIR__ . '/src/class-icon-set-registry.php';
+require_once __DIR__ . '/src/functions/icon-picker.php';
 
 Component_Registry::init();
 
@@ -49,6 +51,12 @@ Field_Type_Registry::register(
 	array(
 		'family'   => 'input',
 		'sanitize' => static function ( $value, $field ) {
+			if ( $value instanceof \Closure || ( is_object( $value ) && is_callable( $value ) ) ) {
+				$value = call_user_func( $value, $field );
+			}
+			if ( is_object( $value ) && ! method_exists( $value, '__toString' ) ) {
+				return '';
+			}
 			if ( ! empty( $field['allow_html'] ) ) {
 				if ( function_exists( 'current_user_can' ) && current_user_can( 'unfiltered_html' ) ) {
 					return stripslashes( (string) $value );
@@ -85,7 +93,7 @@ Field_Type_Registry::register(
 	)
 );
 Field_Type_Registry::register( 'email', array( 'family' => 'input', 'sanitize' => 'sanitize_email' ) );
-Field_Type_Registry::register( 'url', array( 'family' => 'input', 'sanitize' => 'esc_url_raw' ) );
+Field_Type_Registry::register( 'url', array( 'family' => 'input', 'sanitize' => 'wpdev_sanitize_url' ) );
 Field_Type_Registry::register( 'password', array( 'family' => 'input', 'sanitize' => 'sanitize_text_field' ) );
 Field_Type_Registry::register( 'hidden', array( 'family' => 'input', 'sanitize' => 'sanitize_text_field' ) );
 Field_Type_Registry::register( 'header', array( 'family' => 'input', 'sanitize' => '__return_null' ) );
@@ -120,6 +128,24 @@ Field_Type_Registry::register( 'datetime', array( 'family' => 'advanced', 'sanit
 Field_Type_Registry::register( 'wp_editor', array( 'family' => 'advanced', 'sanitize' => 'wp_kses_post' ) );
 Field_Type_Registry::register( 'repeater', array( 'family' => 'advanced', 'sanitize' => null ) );
 Field_Type_Registry::register( 'group', array( 'family' => 'advanced', 'sanitize' => null ) );
+Field_Type_Registry::register(
+	'icon-picker',
+	array(
+		'family'   => 'advanced',
+		'sanitize' => static function ( $value, $field ) {
+			return wpdev_sanitize_icon_field( $value, $field );
+		},
+	)
+);
+Field_Type_Registry::register(
+	'icon_picker',
+	array(
+		'family'   => 'advanced',
+		'sanitize' => static function ( $value, $field ) {
+			return wpdev_sanitize_icon_field( $value, $field );
+		},
+	)
+);
 
 // Action (K1-09).
 Field_Type_Registry::register( 'ajax_button', array( 'family' => 'action', 'ajax' => true, 'sanitize' => '__return_null' ) );

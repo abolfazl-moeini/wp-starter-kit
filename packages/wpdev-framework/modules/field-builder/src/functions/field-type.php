@@ -96,6 +96,76 @@ function wpdev_unregister_field_type( $type ) {
 }
  // end wpdev_unregister_field_type;
 
+if ( ! function_exists( 'wpdev_sanitize_url' ) ) {
+	/**
+	 * Sanitize a URL field value: trim outer whitespace and percent-encode internal spaces.
+	 *
+	 * @since 2.13.22
+	 *
+	 * @param mixed $value Raw URL value.
+	 * @return string
+	 */
+	function wpdev_sanitize_url( $value ) {
+		if ( ! is_string( $value ) ) {
+			return '';
+		}
+
+		$trimmed = trim( $value );
+		if ( '' === $trimmed ) {
+			return '';
+		}
+
+		$encoded = str_replace( ' ', '%20', $trimmed );
+
+		if ( function_exists( 'esc_url_raw' ) ) {
+			return esc_url_raw( $encoded );
+		}
+
+		$clean = preg_replace( '/[\x00-\x1F\x7F<>"\']/', '', $encoded );
+		if ( ! is_string( $clean ) || '' === $clean || preg_match( '/^(javascript|data|vbscript):/i', $clean ) ) {
+			return '';
+		}
+
+		return $clean;
+	}
+}
+
+if ( ! function_exists( 'wpdev_is_valid_url' ) ) {
+	/**
+	 * Validate an HTTP(S) URL while supporting UTF-8 paths and %20-encoded spaces.
+	 *
+	 * PHP's FILTER_VALIDATE_URL rejects non-ASCII (e.g. Persian) path characters.
+	 *
+	 * @since 2.13.22
+	 *
+	 * @param mixed $url Candidate URL.
+	 * @return bool
+	 */
+	function wpdev_is_valid_url( $url ) {
+		if ( ! is_string( $url ) || '' === $url ) {
+			return false;
+		}
+
+		if ( false !== filter_var( $url, FILTER_VALIDATE_URL ) ) {
+			return true;
+		}
+
+		if ( preg_match( '/[\s<>"\'`]/', $url ) ) {
+			return false;
+		}
+
+		$parts = function_exists( 'wp_parse_url' ) ? wp_parse_url( $url ) : parse_url( $url );
+		if ( ! is_array( $parts ) ) {
+			return false;
+		}
+
+		$scheme = isset( $parts['scheme'] ) ? strtolower( (string) $parts['scheme'] ) : '';
+		$host   = isset( $parts['host'] ) ? (string) $parts['host'] : '';
+
+		return in_array( $scheme, array( 'http', 'https' ), true ) && '' !== $host;
+	}
+}
+
 /**
  * Sanitize an image/file/upload field value (attachment ID or URL).
  *
@@ -121,7 +191,7 @@ function wpdev_sanitize_media_field( $value ) {
 			$id = (int) $trimmed;
 			return $id > 0 ? $id : '';
 		}
-		return esc_url_raw( $trimmed );
+		return wpdev_sanitize_url( $trimmed );
 	}
 
 	if ( is_array( $value ) ) {
@@ -129,7 +199,7 @@ function wpdev_sanitize_media_field( $value ) {
 		if ( $id > 0 ) {
 			return $id;
 		}
-		$url = isset( $value['url'] ) && is_string( $value['url'] ) ? esc_url_raw( $value['url'] ) : '';
+		$url = isset( $value['url'] ) && is_string( $value['url'] ) ? wpdev_sanitize_url( $value['url'] ) : '';
 		return $url;
 	}
 
@@ -431,8 +501,11 @@ if ( ! function_exists( 'wpdev_render_video' ) ) {
 		}
 
 		// 4. Direct video file URL (only wrap explicit video binary extensions in native <video> tags).
-		if ( filter_var( $video, FILTER_VALIDATE_URL ) ) {
-			$path = (string) parse_url( $video, PHP_URL_PATH );
+		$video_url = ( preg_match( '#^https?://#i', $video ) && false === strpos( $video, '<' ) )
+			? wpdev_sanitize_url( $video )
+			: $video;
+		if ( '' !== $video_url && wpdev_is_valid_url( $video_url ) ) {
+			$path = (string) parse_url( $video_url, PHP_URL_PATH );
 			$ext  = strtolower( pathinfo( $path, PATHINFO_EXTENSION ) );
 			$mime_map = array(
 				'mp4'  => 'video/mp4',
@@ -446,11 +519,12 @@ if ( ! function_exists( 'wpdev_render_video' ) ) {
 
 			if ( isset( $mime_map[ $ext ] ) ) {
 				$mime_type   = $mime_map[ $ext ];
-				$esc_video   = function_exists( 'esc_url' ) ? esc_url( $video ) : htmlspecialchars( $video, ENT_QUOTES, 'UTF-8' );
+				$esc_video   = function_exists( 'esc_url' ) ? esc_url( $video_url ) : htmlspecialchars( $video_url, ENT_QUOTES, 'UTF-8' );
 				$poster_attr = '';
 				if ( '' !== $poster_url ) {
-					$esc_poster  = function_exists( 'esc_url' ) ? esc_url( $poster_url ) : htmlspecialchars( $poster_url, ENT_QUOTES, 'UTF-8' );
-					$poster_attr = ' poster="' . $esc_poster . '"';
+					$normalized_poster = wpdev_sanitize_url( $poster_url );
+					$esc_poster        = function_exists( 'esc_url' ) ? esc_url( $normalized_poster ) : htmlspecialchars( $normalized_poster, ENT_QUOTES, 'UTF-8' );
+					$poster_attr       = ' poster="' . $esc_poster . '"';
 				}
 				return '<video controls preload="metadata"' . $poster_attr . ' style="max-width:100%;width:100%;height:auto;display:block;"><source src="' . $esc_video . '" type="' . $mime_type . '">Your browser does not support the HTML5 video tag.</video>';
 			}

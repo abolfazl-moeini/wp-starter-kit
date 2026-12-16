@@ -41,11 +41,14 @@ if (! empty($raw_value)) {
                 'thumb_url' => $src ? $src[0] : (function_exists('wp_get_attachment_url') ? (string) wp_get_attachment_url($att_id) : ''),
                 'full_url'  => $full ? $full[0] : (function_exists('wp_get_attachment_url') ? (string) wp_get_attachment_url($att_id) : ''),
             ];
-        } elseif (filter_var($item, FILTER_VALIDATE_URL)) {
+        } elseif (
+            '' !== ( $item_url = ( function_exists( 'wpdev_sanitize_url' ) ? wpdev_sanitize_url( $item ) : str_replace( ' ', '%20', $item ) ) )
+            && ( function_exists( 'wpdev_is_valid_url' ) ? wpdev_is_valid_url( $item_url ) : (bool) filter_var( $item_url, FILTER_VALIDATE_URL ) )
+        ) {
             $images[] = [
-                'id'        => $item,
-                'thumb_url' => $item,
-                'full_url'  => $item,
+                'id'        => $item_url,
+                'thumb_url' => $item_url,
+                'full_url'  => $item_url,
             ];
         }
     }
