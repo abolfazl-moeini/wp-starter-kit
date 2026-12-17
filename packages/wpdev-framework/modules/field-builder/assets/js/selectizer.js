@@ -32,7 +32,8 @@
       .replace(/[\u200C\u200D\u00A0\uFEFF]/g, ' ') // ZWNJ / ZWJ / NBSP -> space
       .toLowerCase()
       .replace(/\s+/g, ' ')
-      .trim();
+      .trim()
+      .replace(/^#(\d+)$/, '$1');
   }
 
   /**
@@ -107,6 +108,8 @@
       if (opts.searchField) {
         if (Array.isArray(opts.searchField)) {
           knownFields = opts.searchField.concat(knownFields);
+        } else if (typeof opts.searchField === 'string' && opts.searchField.indexOf(',') !== -1) {
+          knownFields = opts.searchField.split(',').map(function(s) { return s.trim(); }).filter(Boolean).concat(knownFields);
         } else {
           knownFields.unshift(opts.searchField);
         }
@@ -138,13 +141,17 @@
     }
 
     var rawJoined = parts.join(' ');
-    // If text contains ZWNJ (\u200C), index both spaced and joined variants
-    if (rawJoined.indexOf('\u200C') !== -1) {
-      var normSpace = normalizePersianText(rawJoined);
-      var normJoined = normalizePersianText(rawJoined.replace(/\u200C/g, ''));
-      return normSpace + (normSpace !== normJoined ? ' ' + normJoined : '');
+    var normSpace = normalizePersianText(rawJoined);
+    var normJoined = normalizePersianText(rawJoined.replace(/\u200C/g, ''));
+    var compact = normSpace.replace(/\s+/g, '');
+    var searchTokens = [normSpace];
+    if (normJoined && normJoined !== normSpace) {
+      searchTokens.push(normJoined);
     }
-    return normalizePersianText(rawJoined);
+    if (compact && compact !== normSpace && compact !== normJoined) {
+      searchTokens.push(compact);
+    }
+    return searchTokens.join(' ');
   }
 
   /**
@@ -233,7 +240,7 @@
     const select = jQuery(options.el).selectize({
       valueField: options.valueField,
       labelField: options.labelField,
-      searchField: ['text', 'name', 'display_name', 'domain', 'path', 'title', 'desc', 'code', 'post_title', 'reference_code'],
+      searchField: ['text', 'name', 'display_name', 'domain', 'path', 'title', 'desc', 'code', 'post_title', 'reference_code', 'id', 'ID'],
       options: initialOptions,
       maxItems: options.maxItems,
       create: options.create,
@@ -411,39 +418,109 @@
 
     const selectize = select[0].selectize;
 
-    // Single ajax model: no × control — let users replace the value by typing.
-    // On first keystroke, clear the chip silently, keep the typed query, and
-    // run search. Restore the previous value only if the dropdown closes empty.
-    if (!isMulti) {
-      var singleStash = null;
+    var singleStash = null;
+    var controlInput = (selectize.$control_input && selectize.$control_input[0]) ? selectize.$control_input[0] : null;
 
+    function stashAndClearSingle() {
+      if (isMulti || selectize.isLocked || selectize.isDisabled || !selectize.items.length) {
+        return;
+      }
+      singleStash = selectize.getValue();
+      selectize.clear(true);
+      selectize.loadedSearches = {};
+      selectize.showInput();
+    }
+
+    function restoreSingleStash() {
+      if (singleStash !== null && singleStash !== undefined && !selectize.items.length) {
+        selectize.setValue(singleStash, true);
+      }
+      singleStash = null;
+    }
+
+    // Single ajax model: no × control — let users replace the value by typing.
+    // Selectize blocks keystrokes while single mode is full/hidden, so clear the
+    // selected chip on the first typing keydown / paste (before Selectize's
+    // handler) and silently restore the old value on blur, Escape, or manual
+    // close — never mid-typing when refreshOptions() closes on 0 local matches.
+    if (!isMulti) {
       selectize.on('dropdown_open', function () {
         selectize.showInput();
-        if (selectize.$control_input && selectize.$control_input[0]) {
-          selectize.$control_input[0].focus();
+        if (controlInput) {
+          controlInput.focus();
         }
       });
 
-      selectize.on('type', function (str) {
-        if (!str || !selectize.items.length) {
-          return;
-        }
-        singleStash = selectize.getValue();
-        selectize.clear(true);
-        selectize.setTextboxValue(str);
-        selectize.showInput();
-        selectize.onSearchChange(str);
-      });
+      if (controlInput) {
+        controlInput.addEventListener('keydown', function (event) {
+          var key = event.key || '';
+          if (key === 'Escape' && singleStash !== null && !selectize.items.length) {
+            if (typeof selectize.setTextboxValue === 'function') {
+              selectize.setTextboxValue('');
+            } else {
+              controlInput.value = '';
+            }
+            selectize.lastValue = '';
+            restoreSingleStash();
+            return;
+          }
+          if (!selectize.items.length || selectize.isLocked || selectize.isDisabled) {
+            return;
+          }
+          var modifier = event.ctrlKey || event.metaKey || event.altKey;
+          var pasteShortcut = (key === 'v' || key === 'V') && (event.ctrlKey || event.metaKey) && !event.altKey;
+          var isCompositionOrUnknown = key === 'Process' || key === 'Dead' || key === 'Unidentified';
+          var isTypingChar = key.length === 1 && !modifier;
+          var isDeleteKey = key === 'Backspace' || key === 'Delete';
+          if (!pasteShortcut && !isCompositionOrUnknown && !isTypingChar && !isDeleteKey) {
+            return;
+          }
+          stashAndClearSingle();
+        }, true);
+
+        controlInput.addEventListener('paste', function () {
+          stashAndClearSingle();
+        }, true);
+      }
 
       selectize.on('item_add', function () {
         singleStash = null;
       });
 
       selectize.on('dropdown_close', function () {
-        if (singleStash !== null && singleStash !== undefined && !selectize.items.length) {
-          selectize.setValue(singleStash, true);
+        var typingValue = controlInput ? (controlInput.value || '') : '';
+        if (selectize.isFocused && (typingValue !== '' || selectize.loading > 0)) {
+          return;
         }
-        singleStash = null;
+        restoreSingleStash();
+      });
+
+      selectize.on('blur', function () {
+        restoreSingleStash();
+      });
+    }
+
+    // Search on `input` (paste, IME/composition, autofill) instead of only keyup.
+    // Skip duplicate work when Selectize's keyup handler already saw this value.
+    if (controlInput) {
+      controlInput.addEventListener('input', function () {
+        if (selectize.isLocked || selectize.isDisabled) {
+          return;
+        }
+        var value = controlInput.value || '';
+        if (selectize.lastValue === value) {
+          return;
+        }
+        if (value !== '') {
+          stashAndClearSingle();
+        }
+        selectize.lastValue = value;
+        if (value === '') {
+          selectize.loadedSearches = {};
+        }
+        selectize.onSearchChange(value);
+        selectize.refreshOptions();
+        selectize.trigger('type', value);
       });
     }
 
@@ -513,6 +590,242 @@
 
   };
 
+  /**
+   * Initialize a select field with a trailing “Add new item…” affordance.
+   * Existing options remain selectable; typed values become new options.
+   */
+  function initCreatableSelectize(item) {
+    var $item = jQuery(item);
+    var isMultiple = Boolean(item.multiple) || Number($item.data('max-items')) > 1;
+    var config = window.wpdev_selectizer || {};
+    var l10n = config.i18n || {};
+    var addNewLabel = l10n.addNew || 'Add new item…';
+    var addPrefix = l10n.addPrefix || 'Add "%s"';
+
+    var select = $item.selectize({
+      maxItems: isMultiple ? (Number($item.data('max-items')) || null) : 1,
+      plugins: isMultiple ? ['remove_button'] : [],
+      create: function(input) {
+        var raw = String(input || '').replace(/\s+/g, ' ').trim();
+        if (!raw) {
+          return false;
+        }
+        var normalized = normalizePersianText(raw);
+        var instance = item.selectize || this;
+        if (instance && instance.options) {
+          var keys = Object.keys(instance.options);
+          for (var i = 0; i < keys.length; i++) {
+            var option = instance.options[keys[i]];
+            if (!option) {
+              continue;
+            }
+            var label = option.text !== undefined
+              ? option.text
+              : (option.label !== undefined ? option.label : (option.name !== undefined ? option.name : keys[i]));
+            if (String(keys[i]) === raw || normalizePersianText(String(label)) === normalized) {
+              return false;
+            }
+          }
+        }
+        return { value: raw, text: raw };
+      },
+      render: {
+        option_create: function(data, escape) {
+          var template = addPrefix.indexOf('%s') !== -1 ? addPrefix : 'Add "%s"';
+          var value = data && data.input !== undefined ? String(data.input) : '';
+          return '<div class="create">' + escape(template.replace('%s', value)) + '</div>';
+        },
+      },
+    });
+
+    var selectize = select && select[0] ? select[0].selectize : null;
+    if (!selectize) {
+      return;
+    }
+
+    var controlInput = selectize.$control_input && selectize.$control_input[0]
+      ? selectize.$control_input[0]
+      : null;
+    var singleStash = null;
+
+    function stashAndClearSingle() {
+      if (isMultiple || selectize.isLocked || selectize.isDisabled || !selectize.items.length) {
+        return;
+      }
+      singleStash = selectize.getValue();
+      selectize.clear(true);
+      selectize.loadedSearches = {};
+      selectize.showInput();
+    }
+
+    function restoreSingleStash() {
+      if (singleStash !== null && singleStash !== undefined && !selectize.items.length) {
+        selectize.setValue(singleStash, true);
+      }
+      singleStash = null;
+    }
+
+    function beginNewEntry() {
+      if (selectize.isLocked || selectize.isDisabled) {
+        return;
+      }
+      if (!isMultiple) {
+        stashAndClearSingle();
+      }
+      if (controlInput) {
+        selectize.showInput();
+        controlInput.focus();
+      }
+      selectize.open();
+      appendCreatableUi();
+    }
+
+    function appendCreatableUi() {
+      var $content = selectize.$dropdown_content;
+      if (!$content || !$content.length) {
+        return;
+      }
+      $content.find('.wpdev-selectize-add-new').remove();
+
+      // Selectize prepends its create option; move it to the end of the list.
+      var $create = $content.children('.create').not('.wpdev-selectize-add-new');
+      if ($create.length) {
+        $content.append($create);
+      }
+
+      var query = controlInput ? String(controlInput.value || '') : String(selectize.lastValue || '');
+      if (query.trim() === '') {
+        var $add = jQuery('<div class="create wpdev-selectize-add-new" role="button" tabindex="0"></div>')
+          .text('+ ' + addNewLabel);
+        $add.on('mousedown', function(event) {
+          event.preventDefault();
+          event.stopPropagation();
+        });
+        $add.on('click', function(event) {
+          event.preventDefault();
+          event.stopPropagation();
+          beginNewEntry();
+        });
+        $add.on('keydown', function(event) {
+          if (event.key === 'Enter' || event.key === ' ') {
+            event.preventDefault();
+            beginNewEntry();
+          }
+        });
+        $content.append($add);
+      }
+    }
+
+    // Single select: allow typing to replace the selected item while keeping
+    // the previous value restorable on Escape/blur/close.
+    if (!isMultiple) {
+      selectize.on('dropdown_open', function() {
+        selectize.showInput();
+        if (controlInput) {
+          controlInput.focus();
+        }
+      });
+
+      if (controlInput) {
+        controlInput.addEventListener('keydown', function(event) {
+          var key = event.key || '';
+          if (key === 'Escape' && singleStash !== null && !selectize.items.length) {
+            if (typeof selectize.setTextboxValue === 'function') {
+              selectize.setTextboxValue('');
+            } else {
+              controlInput.value = '';
+            }
+            selectize.lastValue = '';
+            restoreSingleStash();
+            return;
+          }
+          if (!selectize.items.length || selectize.isLocked || selectize.isDisabled) {
+            return;
+          }
+          var modifier = event.ctrlKey || event.metaKey || event.altKey;
+          var pasteShortcut = (key === 'v' || key === 'V') && (event.ctrlKey || event.metaKey) && !event.altKey;
+          var isCompositionOrUnknown = key === 'Process' || key === 'Dead' || key === 'Unidentified';
+          var isTypingChar = key.length === 1 && !modifier;
+          var isDeleteKey = key === 'Backspace' || key === 'Delete';
+          if (!pasteShortcut && !isCompositionOrUnknown && !isTypingChar && !isDeleteKey) {
+            return;
+          }
+          stashAndClearSingle();
+        }, true);
+
+        controlInput.addEventListener('paste', function() {
+          stashAndClearSingle();
+        }, true);
+      }
+
+      selectize.on('item_add', function() {
+        singleStash = null;
+      });
+
+      selectize.on('dropdown_close', function() {
+        var typingValue = controlInput ? (controlInput.value || '') : '';
+        if (selectize.isFocused && (typingValue !== '' || selectize.loading > 0)) {
+          return;
+        }
+        restoreSingleStash();
+      });
+
+      selectize.on('blur', function() {
+        restoreSingleStash();
+      });
+    }
+
+    if (controlInput) {
+      controlInput.addEventListener('input', function() {
+        if (selectize.isLocked || selectize.isDisabled) {
+          return;
+        }
+        var value = controlInput.value || '';
+        if (selectize.lastValue === value) {
+          appendCreatableUi();
+          return;
+        }
+        if (value !== '') {
+          stashAndClearSingle();
+        }
+        selectize.lastValue = value;
+        if (value === '') {
+          selectize.loadedSearches = {};
+        }
+        selectize.onSearchChange(value);
+        selectize.refreshOptions();
+        selectize.trigger('type', value);
+        appendCreatableUi();
+      });
+    }
+
+    var originalRefreshOptions = selectize.refreshOptions;
+    selectize.refreshOptions = function() {
+      var result = originalRefreshOptions.apply(this, arguments);
+      appendCreatableUi();
+      return result;
+    };
+
+    var originalOpen = selectize.open;
+    selectize.open = function() {
+      var result = originalOpen.apply(this, arguments);
+      appendCreatableUi();
+      return result;
+    };
+
+    selectize.on('change', function(value) {
+      var $el = jQuery(item);
+      var vueApp = $el.parents('[data-wpdev-app]').data('wpdev-app');
+      if (vueApp && typeof window['wpdev_' + vueApp] !== 'undefined') {
+        window['wpdev_' + vueApp][$el.attr('name')] = value;
+      }
+    });
+
+    selectize.on('item_add', function() {
+      appendCreatableUi();
+    });
+  }
+
   window.wpdev_initialize_selectizer = function wpdev_initialize_selectizer(scope) {
 
     var $root = scope ? jQuery(scope) : jQuery(document);
@@ -520,6 +833,10 @@
     var $selectizeTargets = $root.is('[data-selectize]') ? $root.add($root.find('[data-selectize]')) : $root.find('[data-selectize]');
     $selectizeTargets.each(function(index, item) {
       if (item.selectize || jQuery(item).hasClass('selectized')) {
+        return;
+      }
+      if (String(jQuery(item).attr('data-creatable')) === '1' || jQuery(item).data('creatable') === true || jQuery(item).data('creatable') === 1) {
+        initCreatableSelectize(item);
         return;
       }
       jQuery(item).selectize();

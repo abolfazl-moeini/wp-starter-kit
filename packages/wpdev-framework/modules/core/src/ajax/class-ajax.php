@@ -537,6 +537,223 @@ class Ajax {
 	}
 
 	/**
+	 * Normalize a CPT search query for consistent Persian/Arabic and numeric ID lookup.
+	 *
+	 * @since 2.13.22
+	 *
+	 * @param string $term Raw search term (may contain wildcard asterisks or leading #ID).
+	 * @return string
+	 */
+	public static function normalize_cpt_search_term( string $term ): string {
+		$clean = trim( $term, "* \t\n\r\0\x0B" );
+		if ( '' === $clean ) {
+			return '';
+		}
+
+		$clean = strtr(
+			$clean,
+			array(
+				'ي' => 'ی',
+				'ى' => 'ی',
+				'ئ' => 'ی',
+				'ے' => 'ی',
+				'ۓ' => 'ی',
+				'ك' => 'ک',
+				'ڪ' => 'ک',
+				'ة' => 'ه',
+				'ۀ' => 'ه',
+				'ؤ' => 'و',
+				'أ' => 'ا',
+				'إ' => 'ا',
+				'آ' => 'ا',
+				'ٱ' => 'ا',
+				'ء' => '',
+				'ـ' => '',
+				'٠' => '0',
+				'١' => '1',
+				'٢' => '2',
+				'٣' => '3',
+				'٤' => '4',
+				'٥' => '5',
+				'٦' => '6',
+				'٧' => '7',
+				'٨' => '8',
+				'٩' => '9',
+				'۰' => '0',
+				'۱' => '1',
+				'۲' => '2',
+				'۳' => '3',
+				'۴' => '4',
+				'۵' => '5',
+				'۶' => '6',
+				'۷' => '7',
+				'۸' => '8',
+				'۹' => '9',
+			)
+		);
+
+		$clean = (string) preg_replace( '/[\x{064B}-\x{065F}\x{0670}]/u', '', $clean );
+		$clean = (string) preg_replace( '/[\x{200C}\x{200D}\x{00A0}\x{FEFF}]/u', ' ', $clean );
+		$clean = function_exists( 'mb_strtolower' ) ? mb_strtolower( $clean, 'UTF-8' ) : strtolower( $clean );
+		$clean = trim( (string) preg_replace( '/\s+/u', ' ', $clean ) );
+
+		if ( preg_match( '/^#(\d+)$/', $clean, $m ) ) {
+			return $m[1];
+		}
+
+		return $clean;
+	}
+
+	/**
+	 * Find matching published post IDs for a post type by exact/partial numeric ID or normalized title.
+	 *
+	 * @since 2.13.22
+	 *
+	 * @param string $post_type Post type slug.
+	 * @param string $raw_term  Raw user query.
+	 * @param array  $exclude   Post IDs to exclude.
+	 * @param array  $include   Optional whitelist of post IDs.
+	 * @param int    $limit     Maximum IDs to return.
+	 * @return array<int, int>
+	 */
+	public static function find_matching_cpt_ids( string $post_type, string $raw_term, array $exclude = array(), array $include = array(), int $limit = 20 ): array {
+		global $wpdb;
+
+		$norm_query = self::normalize_cpt_search_term( $raw_term );
+		if ( '' === $norm_query || ! isset( $wpdb ) || ! is_object( $wpdb ) || empty( $wpdb->posts ) || ! method_exists( $wpdb, 'get_results' ) || ! method_exists( $wpdb, 'prepare' ) ) {
+			return array();
+		}
+
+		$exclude_map = array();
+		foreach ( $exclude as $eid ) {
+			$eid = (int) $eid;
+			if ( $eid > 0 ) {
+				$exclude_map[ $eid ] = true;
+			}
+		}
+
+		$include_map = array();
+		foreach ( $include as $iid ) {
+			$iid = (int) $iid;
+			if ( $iid > 0 ) {
+				$include_map[ $iid ] = true;
+			}
+		}
+
+		$is_numeric_query = ctype_digit( $norm_query );
+		$exact_target_id  = $is_numeric_query ? (int) $norm_query : 0;
+
+		$sql = $wpdb->prepare(
+			"SELECT ID, post_title FROM {$wpdb->posts} WHERE post_type = %s AND post_status = 'publish' ORDER BY ID DESC LIMIT 2000",
+			$post_type
+		);
+		$rows = (array) $wpdb->get_results( $sql );
+
+		// Ensure an exact ID beyond the 2000 most-recent window is still resolved when requested.
+		if ( $exact_target_id > 0 && ! isset( $exclude_map[ $exact_target_id ] ) && ( empty( $include_map ) || isset( $include_map[ $exact_target_id ] ) ) ) {
+			$found_in_rows = false;
+			foreach ( $rows as $row ) {
+				if ( isset( $row->ID ) && (int) $row->ID === $exact_target_id ) {
+					$found_in_rows = true;
+					break;
+				}
+			}
+			if ( ! $found_in_rows && method_exists( $wpdb, 'get_row' ) ) {
+				$exact_row = $wpdb->get_row(
+					$wpdb->prepare(
+						"SELECT ID, post_title FROM {$wpdb->posts} WHERE ID = %d AND post_type = %s AND post_status = 'publish' LIMIT 1",
+						$exact_target_id,
+						$post_type
+					)
+				);
+				if ( is_object( $exact_row ) && ! empty( $exact_row->ID ) ) {
+					array_unshift( $rows, $exact_row );
+				}
+			}
+		}
+
+		$tokens      = array_values( array_filter( explode( ' ', $norm_query ), static function ( $t ) { return '' !== $t; } ) );
+		$query_no_sp = str_replace( ' ', '', $norm_query );
+		$scored      = array();
+
+		foreach ( $rows as $row ) {
+			$pid = isset( $row->ID ) ? (int) $row->ID : 0;
+			if ( $pid <= 0 || isset( $exclude_map[ $pid ] ) ) {
+				continue;
+			}
+			if ( ! empty( $include_map ) && ! isset( $include_map[ $pid ] ) ) {
+				continue;
+			}
+
+			$score = 0;
+			if ( $is_numeric_query ) {
+				$id_str = (string) $pid;
+				if ( $pid === $exact_target_id ) {
+					$score = 10000;
+				} elseif ( 0 === strpos( $id_str, $norm_query ) ) {
+					$score = 5000;
+				} elseif ( false !== strpos( $id_str, $norm_query ) ) {
+					$score = 4000;
+				}
+			}
+
+			$raw_title  = isset( $row->post_title ) ? (string) $row->post_title : '';
+			$norm_title = self::normalize_cpt_search_term( $raw_title );
+			$title_nosp = str_replace( ' ', '', $norm_title );
+
+			if ( '' !== $norm_title ) {
+				if ( $norm_title === $norm_query ) {
+					$score = max( $score, 2000 );
+				} elseif ( 0 === strpos( $norm_title, $norm_query ) ) {
+					$score = max( $score, 1500 );
+				} elseif ( false !== strpos( $norm_title, $norm_query ) || ( '' !== $query_no_sp && false !== strpos( $title_nosp, $query_no_sp ) ) ) {
+					$score = max( $score, 1000 );
+				} elseif ( count( $tokens ) > 1 ) {
+					$all_match = true;
+					foreach ( $tokens as $tok ) {
+						if ( false === strpos( $norm_title, $tok ) && false === strpos( $title_nosp, $tok ) ) {
+							$all_match = false;
+							break;
+						}
+					}
+					if ( $all_match ) {
+						$score = max( $score, 500 );
+					}
+				}
+			}
+
+			if ( $score > 0 ) {
+				$scored[] = array(
+					'id'    => $pid,
+					'score' => $score,
+					'title' => $norm_title,
+				);
+			}
+		}
+
+		usort(
+			$scored,
+			static function ( array $a, array $b ): int {
+				if ( $a['score'] !== $b['score'] ) {
+					return $b['score'] <=> $a['score'];
+				}
+				$cmp = strcmp( $a['title'], $b['title'] );
+				return 0 !== $cmp ? $cmp : ( $b['id'] <=> $a['id'] );
+			}
+		);
+
+		$ids = array();
+		foreach ( $scored as $item ) {
+			$ids[] = $item['id'];
+			if ( count( $ids ) >= $limit ) {
+				break;
+			}
+		}
+
+		return $ids;
+	}
+
+	/**
 	 * Search models using our ajax endpoint.
 	 *
 	 * @since 2.0.0
@@ -654,34 +871,76 @@ class Ajax {
 			 * Any registered post type (page, professors, …) can be used as
 			 * data-model on a WPDev `model` field — same selectizer contract.
 			 */
-			$post_query = array(
-				'post_type'      => $args['model'],
-				'post_status'    => 'publish',
-				'posts_per_page' => 20,
-				'orderby'        => 'title',
-				'order'          => 'ASC',
-			);
+			$raw_search  = !empty($query['search']) ? trim((string) $query['search'], '*') : '';
+			$exclude_ids = !empty($query['id__not_in']) ? array_map('absint', (array) $query['id__not_in']) : array();
+			$include_ids = !empty($query['id__in']) ? array_map('absint', (array) $query['id__in']) : array();
 
-			if (!empty($query['search'])) {
+			$results         = array();
+			$matched_cpt_ids = '' !== $raw_search
+				? self::find_matching_cpt_ids((string) $args['model'], $raw_search, $exclude_ids, $include_ids, 20)
+				: array();
 
-				$post_query['s'] = trim((string) $query['search'], '*');
+			if (!empty($matched_cpt_ids)) {
+				if (function_exists('get_post')) {
+					foreach ($matched_cpt_ids as $matched_id) {
+						$matched_post = get_post((int) $matched_id);
+						if ($matched_post && (!isset($matched_post->post_status) || 'publish' === $matched_post->post_status)) {
+							$results[] = $matched_post;
+						}
+					}
+				} else {
+					$results = get_posts(array(
+						'post_type'        => $args['model'],
+						'post_status'      => 'publish',
+						'posts_per_page'   => count($matched_cpt_ids),
+						'post__in'         => $matched_cpt_ids,
+						'orderby'          => 'post__in',
+						'suppress_filters' => true,
+					));
+				}
+			}
 
-			} // end if;
+			$norm_search_term = '' !== $raw_search ? self::normalize_cpt_search_term($raw_search) : '';
+			$is_id_lookup     = '' !== $norm_search_term && ctype_digit($norm_search_term);
 
-			if (!empty($query['id__not_in'])) {
+			if ('' === $raw_search || (!$is_id_lookup && count($results) < 20)) {
+				$remaining  = 20 - count($results);
+				$post_query = array(
+					'post_type'      => $args['model'],
+					'post_status'    => 'publish',
+					'posts_per_page' => !empty($include_ids) ? -1 : $remaining,
+					'orderby'        => 'title',
+					'order'          => 'ASC',
+				);
 
-				$post_query['post__not_in'] = array_map('absint', (array) $query['id__not_in']);
+				if ('' !== $raw_search) {
+					$post_query['s'] = $raw_search;
+				}
 
-			} // end if;
+				$combined_exclude = $exclude_ids;
+				foreach ($results as $existing_post) {
+					if (isset($existing_post->ID)) {
+						$combined_exclude[] = (int) $existing_post->ID;
+					}
+				}
+				$combined_exclude = array_values(array_unique(array_filter($combined_exclude)));
 
-			if (!empty($query['id__in'])) {
+				if (!empty($combined_exclude)) {
+					$post_query['post__not_in'] = $combined_exclude;
+				}
 
-				$post_query['post__in']       = array_map('absint', (array) $query['id__in']);
-				$post_query['posts_per_page'] = -1;
-
-			} // end if;
-
-			$results = get_posts($post_query);
+				if (!empty($include_ids)) {
+					$filtered_include = array_values(array_diff($include_ids, $combined_exclude));
+					if (!empty($filtered_include)) {
+						$post_query['post__in'] = $filtered_include;
+						$extra_results          = get_posts($post_query);
+						$results                = array_merge($results, $extra_results);
+					}
+				} else {
+					$extra_results = get_posts($post_query);
+					$results       = array_merge($results, $extra_results);
+				}
+			}
 
 			$results = array_map(function($post) use ($args) {
 				$item = (array) $post;

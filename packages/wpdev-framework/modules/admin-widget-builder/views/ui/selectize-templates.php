@@ -136,7 +136,7 @@
 
     <div>
 
-      <span class="wpdev-block">{{ name }} ({{ type }})</span>
+      <span class="wpdev-block">{{ typeof name !== 'undefined' ? name : (typeof post_title !== 'undefined' ? post_title : '') }}{{ (typeof ID !== 'undefined' && ID) ? ' (#' + ID + ')' : ((typeof id !== 'undefined' && id) ? ' (#' + id + ')' : '') }}{{ typeof type !== 'undefined' && type ? ' (' + type + ')' : '' }}</span>
 
       <small>{{ formatted_price }}</small>
 
@@ -160,7 +160,7 @@
 
     <div>
 
-      <span class="wpdev-block">{{ name }} ({{ type }})</span>
+      <span class="wpdev-block">{{ typeof name !== 'undefined' ? name : (typeof post_title !== 'undefined' ? post_title : '') }}{{ (typeof ID !== 'undefined' && ID) ? ' (#' + ID + ')' : ((typeof id !== 'undefined' && id) ? ' (#' + id + ')' : '') }}{{ typeof type !== 'undefined' && type ? ' (' + type + ')' : '' }}</span>
 
       <small>{{ formatted_price }}</small>
 
