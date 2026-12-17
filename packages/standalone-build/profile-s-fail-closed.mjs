@@ -881,6 +881,30 @@ export async function buildTargetPhpEvidence({
   };
 }
 
+function sanitizeStraussTargetDir(raw) {
+  const v = String(raw ?? "vendor-prefixed");
+  if (path.isAbsolute(v)) {
+    throw new Error(
+      `Profile S cannot prove Strauss scoping for configured packages: target_directory '${v}' is absolute and escapes the source tree.`
+    );
+  }
+  const norm = path.posix.normalize(v.replace(/\\/g, "/"));
+  if (norm === ".." || norm.startsWith("../") || norm.includes("/../") || norm.endsWith("/..")) {
+    throw new Error(
+      `Profile S cannot prove Strauss scoping for configured packages: target_directory '${v}' escapes the source tree.`
+    );
+  }
+  const trimmed = norm.replace(/^\/+|\/+$/g, "");
+  if (!trimmed || trimmed === ".") return "vendor-prefixed";
+  return trimmed;
+}
+
+function isPathInsideRoot(root, target) {
+  const resolvedRoot = path.resolve(root) + path.sep;
+  const resolvedTarget = path.resolve(target);
+  return resolvedTarget === path.resolve(root) || resolvedTarget.startsWith(resolvedRoot);
+}
+
 /** First declared class-like FQCN in one PHP file (best-effort static scan). */
 function firstDeclaredFqcnInFile(filePath) {
   let text;
@@ -945,7 +969,8 @@ export async function assertProfileSScopingProvable({ composerModel, sourceDir, 
   if (packages.length === 0) {
     return { checked: false, packages: [] };
   }
-  const targetDirName = strauss.target_directory || "vendor-prefixed";
+  const rawTargetDir = strauss.target_directory || "vendor-prefixed";
+  const targetDirName = sanitizeStraussTargetDir(rawTargetDir);
   const namespacePrefix = typeof strauss.namespace_prefix === "string" ? strauss.namespace_prefix.replace(/^\\+|\\+$/g, "") : "";
   const fail = (reason) => {
     throw new Error(
@@ -957,6 +982,9 @@ export async function assertProfileSScopingProvable({ composerModel, sourceDir, 
 
   if (!namespacePrefix) fail(`namespace_prefix is not configured (target '${targetDirName}/')`);
   const prefixAutoload = path.join(sourceDir, targetDirName, "autoload.php");
+  if (!isPathInsideRoot(sourceDir, prefixAutoload)) {
+    fail(`target_directory '${rawTargetDir}' escapes the source tree`);
+  }
   if (!fs.existsSync(prefixAutoload)) {
     fail(`'${targetDirName}/autoload.php' is not present in the source tree (no already-prefixed input to prove)`);
   }

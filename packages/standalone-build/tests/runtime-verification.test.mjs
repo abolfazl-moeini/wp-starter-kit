@@ -131,6 +131,30 @@ test("RV: refresh failure and probe timeout abort verification", async () => {
   );
 });
 
+test("RV: an already-aborted parent signal bounds verification immediately", async () => {
+  const parent = new AbortController();
+  parent.abort(new Error("pipeline cancelled"));
+  // A probe that ignores its signal must not hang past the bound: before the
+  // fix, the abort listener was attached after the controller had already
+  // aborted, so neither the parent abort nor the timeout could settle the race.
+  const watchdog = new Promise((_, reject) =>
+    setTimeout(() => reject(new Error("verification was not bounded by the aborted signal")), 500)
+  );
+  await assert.rejects(
+    Promise.race([
+      verifyDeployedRuntime({
+        mode: "web",
+        expectedBuildId: "build-x",
+        timeoutMs: 50,
+        signal: parent.signal,
+        probe: () => new Promise(() => {}),
+      }),
+      watchdog,
+    ]),
+    /pipeline cancelled/
+  );
+});
+
 test("RV: manifest digest echoed by runtime must match when both sides known", async () => {
   await assert.rejects(
     verifyDeployedRuntime({
@@ -229,9 +253,12 @@ test("RV: embedded build identity round-trips from fixture ZIP and build-identit
     const staging = path.join(tmpRoot, slug);
     await fs.promises.mkdir(staging, { recursive: true });
     await fs.promises.writeFile(path.join(staging, `${slug}.php`), "<?php // fixture\n", "utf8");
+    // Exact assembler emission shape: single-quoted key, JSON-encoded
+    // (double-quoted) value. A fixture with matching quotes hid the parser
+    // defect that made every real artifact look identity-less.
     await fs.promises.writeFile(
       path.join(staging, "build-identity.php"),
-      `<?php return ['build_id' => 'build-${slug}-abc123', 'consumer' => '${slug}'];\n`,
+      `<?php\n$wpdevBuildIdentity = [\n    'build_id' => ${JSON.stringify(`build-${slug}-abc123`)},\n    'consumer' => ${JSON.stringify(slug)},\n    'profile' => "Profile S",\n];\nreturn $wpdevBuildIdentity;\n`,
       "utf8"
     );
     const manifest = await generateArtifactManifest({
@@ -250,6 +277,16 @@ test("RV: embedded build identity round-trips from fixture ZIP and build-identit
     assert.equal(identity.manifestDigest, manifest.manifestDigest);
     assert.equal(readEmbeddedBuildIdFromDir(staging), `build-${slug}-abc123`);
     assert.equal(parseBuildIdentityPhp("<?php return [];"), null);
+    // Every quote combination for key and value must parse: the generated
+    // file mixes them (single-quoted key, double-quoted value).
+    for (const key of ["'build_id'", '"build_id"']) {
+      for (const value of ["'build-quoted-1'", '"build-quoted-2"']) {
+        assert.ok(
+          parseBuildIdentityPhp(`<?php return [${key} => ${value}];`),
+          `parser must accept key ${key} with value ${value}`
+        );
+      }
+    }
   } finally {
     await fs.promises.rm(tmpRoot, { recursive: true, force: true }).catch(() => {});
   }

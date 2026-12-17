@@ -16,6 +16,7 @@ import {
   executeWebRuntimeHealthCheck,
 } from "../deploy-standalone-plugin.mjs";
 import {
+  computeManifestDigest,
   createCanonicalZip,
   generateArtifactManifest,
 } from "../canonical-artifact-manifest.mjs";
@@ -513,5 +514,72 @@ test("F13/P1-02: executeWebRuntimeHealthCheck asserts identity even on HTTP 200 
     assert.equal(ok.buildId, "build-stale");
   } finally {
     await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test("F13/P1-02: caller-pinned build identity must match the artifact manifest", async () => {
+  const tmpRoot = await fs.promises.mkdtemp(path.join(os.tmpdir(), "f13-pinned-identity-"));
+  try {
+    const pluginSlug = "sample-standalone-plugin";
+    const fx = await setupRuntimeVersionedPlugin(tmpRoot, pluginSlug);
+
+    await assert.rejects(
+      atomicDeployPlugin(fx.v2Zip, pluginSlug, {
+        pluginsDir: fx.pluginsDir,
+        contentRoot: tmpRoot,
+        skipPluginLock: true,
+        // The pool may still serve this pinned identity; without comparing it
+        // to the extracted manifest, the probe would "verify" old code against
+        // newly installed bytes.
+        expectedBuildId: "build-pinned-but-not-in-artifact",
+      }),
+      /Candidate build identity mismatch/,
+    );
+
+    const content = await fs.promises.readFile(path.join(fx.targetDir, `${pluginSlug}.php`), "utf8");
+    assert.ok(content.includes("Version 1.0"), "target must not be swapped when the pin cannot be bound");
+  } finally {
+    await fs.promises.rm(tmpRoot, { recursive: true, force: true }).catch(() => {});
+  }
+});
+
+test("F13/P1-02: web mode without a candidate identity refuses before the swap", async () => {
+  const tmpRoot = await fs.promises.mkdtemp(path.join(os.tmpdir(), "f13-no-identity-"));
+  try {
+    const pluginSlug = "sample-standalone-plugin";
+    const fx = await setupRuntimeVersionedPlugin(tmpRoot, pluginSlug);
+
+    // Identity-less candidate: no build-identity.php and no buildId in the manifest.
+    const staging = path.join(tmpRoot, "identityless", pluginSlug);
+    await fs.promises.mkdir(path.join(staging, "src/FrameworkClosure"), { recursive: true });
+    await fs.promises.writeFile(path.join(staging, `${pluginSlug}.php`), "<?php // v3 without identity\n", "utf8");
+    await fs.promises.writeFile(path.join(staging, "src/FrameworkClosure/functions-closure.php"), "<?php // closure\n", "utf8");
+    const manifest = await generateArtifactManifest({ rootDir: staging, consumer: pluginSlug, profile: "Profile S" });
+    // Simulate a legacy manifest that carries no build identity at all.
+    delete manifest.buildId;
+    manifest.manifestDigest = computeManifestDigest(manifest);
+    await fs.promises.writeFile(path.join(staging, "artifact-manifest.json"), JSON.stringify(manifest, null, 2), "utf8");
+    const zipPath = path.join(tmpRoot, `${pluginSlug}-identityless-profile-s.zip`);
+    await createCanonicalZip({ sourceRoot: staging, outputZip: zipPath, rootName: pluginSlug });
+
+    await assert.rejects(
+      runDirectDeployTransaction({
+        zipPath,
+        pluginSlug,
+        options: {
+          contentRoot: tmpRoot,
+          pluginsDir: fx.pluginsDir,
+          distDir: fx.distDir,
+          allowExternalConsumers: true,
+          runtimeProbe: async () => ({ buildId: "build-whatever", ready: true }),
+        },
+      }),
+      /requires a candidate build identity/,
+    );
+
+    const content = await fs.promises.readFile(path.join(fx.targetDir, `${pluginSlug}.php`), "utf8");
+    assert.ok(content.includes("Version 1.0"), "identity-less candidate must be refused before the swap");
+  } finally {
+    await fs.promises.rm(tmpRoot, { recursive: true, force: true }).catch(() => {});
   }
 });

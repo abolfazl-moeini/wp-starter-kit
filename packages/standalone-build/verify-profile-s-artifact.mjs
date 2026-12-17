@@ -132,7 +132,7 @@ export async function verifyProfileSArtifact({
     // itself (standalone verification of a ZIP stays self-consistent),
     // then the legacy profile-name inference for pre-contract artifacts.
     let embeddedCapabilities;
-    if (capabilities === undefined && stripComments === undefined) {
+    if (capabilities === undefined) {
       try {
         const embeddedManifest = JSON.parse(
           await readFile(path.join(extractedPlugin, "artifact-manifest.json"), "utf8"),

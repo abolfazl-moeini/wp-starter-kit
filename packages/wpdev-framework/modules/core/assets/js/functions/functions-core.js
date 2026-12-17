@@ -105,7 +105,7 @@ window.wpdev_initialize_imagepicker = function() {
 
     });
 
-    that.off('click', 'a.wpdev-remove-image').on('click', function(e) {
+    that.off('click', 'a.wpdev-remove-image').on('click', 'a.wpdev-remove-image', function(e) {
 
       e.preventDefault();
 

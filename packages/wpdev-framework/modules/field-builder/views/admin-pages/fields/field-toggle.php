@@ -50,10 +50,12 @@
           $dyn_for_attr = ' :for="' . esc_attr($dyn_id_expr) . '"';
         }
       }
+      $is_checked     = ( $field->value == 1 );
+      $is_array_field = ( substr( (string) $field->id, -2 ) === '[]' );
       ?>
 
-      <input type="hidden" name="<?php echo esc_attr($field->id); ?>" <?php if ($dyn_name) : ?>:name="<?php echo esc_attr($dyn_name); ?>" <?php endif; ?>value="0"<?php disabled($field->disabled); ?> />
-      <input class="wpdev-tgl wpdev-tgl-ios" value="1" <?php checked($field->value == 1); ?> id="<?php echo esc_attr($toggle_uid); ?>"<?php echo $dyn_id_attr; ?> type="checkbox" name="<?php echo esc_attr($field->id); ?>" <?php echo $field->get_html_attributes(); ?> />
+      <input type="hidden" name="<?php echo esc_attr($field->id); ?>" <?php if ($dyn_name) : ?>:name="<?php echo esc_attr($dyn_name); ?>" <?php endif; ?>value="0"<?php disabled( $field->disabled || ( $is_array_field && $is_checked ) ); ?> />
+      <input class="wpdev-tgl wpdev-tgl-ios" value="1" <?php checked( $is_checked ); ?> id="<?php echo esc_attr($toggle_uid); ?>"<?php echo $dyn_id_attr; ?> type="checkbox" name="<?php echo esc_attr($field->id); ?>" <?php echo $field->get_html_attributes(); ?> />
 
       <label class="wpdev-tgl-btn wp-ui-highlight wpdev-surface-blue-500" for="<?php echo esc_attr($toggle_uid); ?>"<?php echo $dyn_for_attr; ?>></label>
 

@@ -229,7 +229,9 @@ function blankPhpNoise(src) {
       blankTo(j);
       continue;
     }
-    if (c === "#") {
+    // `#[...]` is a PHP 8 attribute, not a `#` comment: leave it as code so
+    // a declaration on the same line is not swallowed.
+    if (c === "#" && src[i + 1] !== "[") {
       let j = i;
       while (j < n && src[j] !== "\n") j++;
       blankTo(j);
@@ -240,11 +242,12 @@ function blankPhpNoise(src) {
       blankTo(end === -1 ? n : end + 2);
       continue;
     }
-    const heredoc = src.slice(i).match(/^<<<(['"]?)([A-Za-z_][A-Za-z0-9_]*)\1\r?\n/);
+    const heredoc = src.slice(i).match(/^<<<[ \t]*(['"]?)([A-Za-z_][A-Za-z0-9_]*)\1[ \t]*\r?\n/);
     if (heredoc) {
       blankTo(i + heredoc[0].length);
       const tag = heredoc[2];
-      const re = new RegExp(`^${tag};?\\r?$`, "m");
+      // PHP 7.3+ allows an indented closing marker (and trailing spaces).
+      const re = new RegExp(`^[ \\t]*${tag};?[ \\t]*\\r?$`, "m");
       const rest = src.slice(i);
       const m = re.exec(rest);
       if (m) blankTo(i + m.index + m[0].length);
@@ -272,14 +275,17 @@ function blankPhpNoise(src) {
  * every remaining brace is structural.
  */
 function parsePhpDeclarations(cleanSrc) {
-  const DECL_RE = /(?:^|[;{}]|\?>|<\?php)\s*(?:abstract\s+|final\s+|readonly\s+)*(class|interface|trait|enum)\s+([A-Za-z_\x80-\xff][A-Za-z0-9_\x80-\xff]*)/gm;
+  // PHP keywords are case-insensitive (`CLASS Foo`, `Namespace Foo;`): the
+  // parser must not disagree with the release audit about the same file.
+  const DECL_RE = /(?:^|[;{}]|\?>|<\?php)\s*(?:abstract\s+|final\s+|readonly\s+)*(class|interface|trait|enum)\s+([A-Za-z_\x80-\xff][A-Za-z0-9_\x80-\xff]*)/gmi;
 
   const collectFrom = (text, namespace, declarations) => {
-    const re = new RegExp(DECL_RE.source, "gm");
+    const re = new RegExp(DECL_RE.source, "gmi");
     let m;
     while ((m = re.exec(text)) !== null) {
       declarations.push({
-        kind: m[1],
+        // Downstream consumers compare against lowercase kinds.
+        kind: m[1].toLowerCase(),
         name: m[2],
         fqcn: namespace !== "" ? `${namespace}\\${m[2]}` : m[2],
       });
@@ -288,7 +294,7 @@ function parsePhpDeclarations(cleanSrc) {
 
   // Segment partition: [{namespace, text}] covering the whole file.
   const segments = [];
-  const bracedRe = /(?:^|[;{}]|\?>|<\?php)\s*namespace\s+\\?([A-Za-z0-9_\\]*)\s*\{/gm;
+  const bracedRe = /(?:^|[;{}]|\?>|<\?php)\s*namespace\s+\\?([A-Za-z0-9_\\]*)\s*\{/gmi;
   let bm;
   let sawBraced = false;
   while ((bm = bracedRe.exec(cleanSrc)) !== null) {
@@ -328,7 +334,7 @@ function parsePhpDeclarations(cleanSrc) {
   }
 
   // Unbracketed: split at each `namespace X;` statement.
-  const nsRe = /(?:^|[;{}]|\?>|<\?php)\s*namespace\s+\\?([A-Za-z0-9_\\]+)\s*;/gm;
+  const nsRe = /(?:^|[;{}]|\?>|<\?php)\s*namespace\s+\\?([A-Za-z0-9_\\]+)\s*;/gmi;
   let globalText = "";
   let currentNs = "";
   let last = 0;
@@ -488,7 +494,16 @@ export async function generateClosureClassmap(targetDir) {
       for (const decl of declarations) {
         const key = decl.fqcn.toLowerCase();
         const seen = seenSymbols.get(key);
-        if (seen && seen.rel !== rel) {
+        if (seen) {
+          if (seen.rel === rel) {
+            // Same file declares the same FQCN twice: PHP fatal at runtime
+            // (cannot redeclare class). Fail closed instead of silently
+            // dropping the second declaration.
+            throw new Error(
+              `Ambiguous closure symbol ${decl.fqcn}: declared twice in the same file ${rel}. ` +
+                "The closure classmap cannot resolve this symbol unambiguously; remove or rename one declaration.",
+            );
+          }
           if (seen.sha256 === fileSha) {
             // Byte-identical copies (mirrored trees): deterministic first
             // wins in sorted traversal order, recorded for visibility.
@@ -643,13 +658,20 @@ export async function enrichClosureClassmapFile(closureDir, symbolClasses) {
   }
   const warnings = [];
   const additions = {};
+  // PHP class names are case-insensitive: index emitted destinations by
+  // lowercased name so Foo and FOO collide instead of silently coexisting.
+  const emittedSeen = new Map();
+  for (const existingKey of Object.keys(map)) {
+    emittedSeen.set(existingKey.toLowerCase(), map[existingKey]);
+  }
   for (const fqcn of Object.keys(map)) {
     const mangled = resolveMangledClassName(symbolClasses, fqcn);
     if (!mangled) {
       warnings.push(`no emitted destination for ${fqcn} (kept original-only)`);
       continue;
     }
-    const existing = map[mangled] ?? additions[mangled];
+    const mangledKey = mangled.toLowerCase();
+    const existing = emittedSeen.get(mangledKey);
     if (existing !== undefined) {
       if (existing !== map[fqcn]) {
         // Two distinct originals emitting to one destination is a C1
@@ -666,6 +688,7 @@ export async function enrichClosureClassmapFile(closureDir, symbolClasses) {
     }
     if (mangled !== fqcn) {
       additions[mangled] = map[fqcn];
+      emittedSeen.set(mangledKey, map[fqcn]);
     }
   }
   const enrichedTraits = [...traits];

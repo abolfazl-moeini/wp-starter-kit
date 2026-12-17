@@ -418,9 +418,11 @@ class Advanced_Fields_Registry {
 			if ( function_exists( 'wpdev_sanitize_url' ) ) {
 				return wpdev_sanitize_url( $value );
 			}
+			$encoded = str_replace( ' ', '%20', trim( $value ) );
 			if ( function_exists( 'esc_url_raw' ) ) {
-				return (string) esc_url_raw( trim( $value ) );
+				return (string) esc_url_raw( $encoded );
 			}
+			return $encoded;
 		}
 		if ( 'number' === $type ) {
 			return is_numeric( $value ) ? 0 + $value : '';

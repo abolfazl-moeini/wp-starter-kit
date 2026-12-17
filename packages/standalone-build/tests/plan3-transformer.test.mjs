@@ -918,3 +918,39 @@ echo $handlerClass::ACTION . "|" . $handlerClass::action() . "|" . $handlerClass
   }
 });
 
+
+test("Plan 3: --function-prefix freezes cross-artifact public functions while mangling internal ones", async () => {
+  const tempDir = await mkdtemp(path.join(os.tmpdir(), "plan3-prefix-"));
+  const mapFile = path.join(tempDir, "symbol-map.json");
+  const srcFile = path.join(tempDir, "api.php");
+  try {
+    await writeFile(
+      srcFile,
+      `<?php
+function myplugin_public_api($key, $default = null) {
+    return $key === "ok" ? "api-result" : $default;
+}
+function internal_secret_helper() {
+    return "hidden";
+}
+echo myplugin_public_api("ok", "fallback");
+`,
+      "utf8",
+    );
+    await execFileAsync("php", [TRANSFORMER_PHP, "--dump-map", tempDir, mapFile, "seed-prefix", "--function-prefix=myplugin_"]);
+    await execFileAsync("php", [TRANSFORMER_PHP, "--batch", tempDir, mapFile, "seed-prefix", "", "--function-prefix=myplugin_"]);
+    const transformed = await readFile(srcFile, "utf8");
+    assert.ok(
+      transformed.includes("myplugin_public_api"),
+      "function with reserved project prefix must keep its name for cross-artifact calls",
+    );
+    assert.ok(
+      !transformed.includes("internal_secret_helper"),
+      "internal function without reserved prefix must be mangled",
+    );
+    const { stdout } = await execFileAsync("php", [srcFile]);
+    assert.ok(stdout.includes("api-result"), `frozen public function must stay callable, got: ${stdout}`);
+  } finally {
+    await rm(tempDir, { recursive: true, force: true }).catch(() => {});
+  }
+});

@@ -595,19 +595,39 @@ export async function atomicDeployPlugin(profileSZip, pluginName, options = {}) 
       throw new Error(`Atomic deploy aborted: extracted candidate failed integrity check (${verifyReport.status})`);
     }
 
-    // Approved serving-runtime identity: caller-pinned or the candidate
-    // manifest's buildId. The web probe must report this exact identity
-    // from executing code before commit.
-    let candidateBuildId = options.expectedBuildId || null;
-    if (!candidateBuildId) {
-      try {
-        const candidateManifest = JSON.parse(
-          await fs.promises.readFile(path.join(extractedPluginDir, "artifact-manifest.json"), "utf8")
-        );
-        candidateBuildId = candidateManifest.buildId || null;
-      } catch {
-        candidateBuildId = null;
-      }
+    // Approved serving-runtime identity: the candidate manifest's buildId,
+    // cross-checked against any caller-pinned value. Accepting a pin without
+    // comparing it to the extracted manifest would let the pool "verify" the
+    // old serving build against newly installed bytes (identity mismatch).
+    let manifestBuildId = null;
+    try {
+      const candidateManifest = JSON.parse(
+        await fs.promises.readFile(path.join(extractedPluginDir, "artifact-manifest.json"), "utf8")
+      );
+      manifestBuildId = candidateManifest.buildId || null;
+    } catch {
+      manifestBuildId = null;
+    }
+    if (options.expectedBuildId && manifestBuildId && options.expectedBuildId !== manifestBuildId) {
+      throw new Error(
+        `Candidate build identity mismatch: caller pinned '${options.expectedBuildId}' but the artifact manifest embeds '${manifestBuildId}'`
+      );
+    }
+    if (options.expectedBuildId && !manifestBuildId) {
+      throw new Error(
+        `Candidate carries no build identity in its artifact manifest; caller-pinned identity '${options.expectedBuildId}' cannot be bound to the deployed bytes`
+      );
+    }
+    const candidateBuildId = manifestBuildId || options.expectedBuildId || null;
+
+    // Web-mode verification proves the serving pool executes THIS candidate.
+    // Without an identity there is nothing to prove against: refuse before
+    // the swap instead of forcing a rollback after an outage window.
+    if (runtimeConfig.mode === "web" && !candidateBuildId) {
+      throw new Error(
+        "Runtime verification (web mode) requires a candidate build identity, but this artifact has none. " +
+          "Rebuild with the current assembler (build-identity.php) or use explicit filesystem-only mode for local/fixture deploys."
+      );
     }
 
     // Pre-swap PHP syntax validation on candidate bootstrap
@@ -1484,6 +1504,7 @@ export async function runPipelineOrchestration(options = {}) {
       frameworkStrip: options.frameworkStrip ?? parsedFlags.frameworkStrip,
       frameworkMangle: options.frameworkMangle ?? parsedFlags.frameworkMangle,
       stripComments: options.stripComments ?? parsedFlags.stripComments,
+      functionPrefix: options.functionPrefix ?? parsedFlags.functionPrefix ?? effectiveRegistry[plugin]?.functionPrefix ?? effectiveConfig.functionPrefix ?? null,
       frozenClasses: options.frozenClasses ?? parsedFlags.frozenClasses,
       frozenFunctions: options.frozenFunctions ?? parsedFlags.frozenFunctions,
       frozenConstants: options.frozenConstants ?? parsedFlags.frozenConstants,
@@ -1913,9 +1934,6 @@ export async function runPipelineOrchestration(options = {}) {
           : pluginBuildPlan.artifactIdentity.capabilityTag;
         const targetZipPath = path.join(customDistDir, resolveArtifactZipName(pluginBuildPlan));
         const activeSkipZip = Boolean(pluginBuildPlan.skipZip);
-        if (activeSkipZip && fs.existsSync(targetZipPath)) {
-          await fs.promises.rm(targetZipPath, { force: true });
-        }
 
         const cachedArtifact = cache.artifacts?.[plugin];
         const expectedProfile = activeProfile;
@@ -1943,6 +1961,12 @@ export async function runPipelineOrchestration(options = {}) {
 
         if (!pluginPlan.shouldRebuild && cacheValidation.valid) {
           console.log(`⏩ [${plugin}] SKIP: ${pluginPlan.reason}`);
+          // Directory-only mode keeps its no-final-ZIP invariant on a
+          // validated cache hit, but only AFTER the cached directory is
+          // proven valid: a stale ZIP is never removed on a failed build.
+          if (activeSkipZip && fs.existsSync(targetZipPath)) {
+            await fs.promises.rm(targetZipPath, { force: true });
+          }
           return {
             status: "cached",
             plugin,
@@ -1992,6 +2016,7 @@ export async function runPipelineOrchestration(options = {}) {
             minifyAssets: pluginBuildPlan.assetPolicy.minifyAssets,
             skipZip: pluginBuildPlan.skipZip,
             targetPhp: pluginBuildPlan.targetPhp,
+            functionPrefix: pluginBuildPlan.functionPrefix,
             phpBin: pluginBuildPlan.phpBin || undefined,
             enforceTargetPhp: pluginBuildPlan.enforceTargetPhp || undefined,
             signal: taskOptions?.signal,
@@ -2742,8 +2767,16 @@ export async function runPipelineOrchestration(options = {}) {
         const stagedBytes = await readFile(stagedReceiptFile);
         const stagedDigest = crypto.createHash("sha256").update(stagedBytes).digest("hex");
 
+        // A verified-skip re-publishes the receipt that already describes the
+        // deployed bytes (optionally with refreshed runtime evidence). Its
+        // transactionId belongs to the deployment that produced those bytes;
+        // requiring the current id would reject every no-op re-deploy. The
+        // receipt was already validated against the target and approved
+        // digest in the deploy node, so the identity check stays off only for
+        // skipped targets.
+        const deploySkipped = results[`deploy:${p}`]?.status === "skipped";
         const loaded = await loadDeployReceiptRecord(stagedReceiptFile, p, {
-          transactionId: currentTransactionId,
+          transactionId: deploySkipped ? null : currentTransactionId,
           expectedPluginsDir: customPluginsDir,
           artifactId: receipt.artifactId,
           registry: effectiveRegistry,
@@ -3078,6 +3111,25 @@ export async function runDirectDeployTransaction({
     const txId = `tx-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
     const backupToken = `.${pluginSlug}.backup-${txId}`;
     const stagingToken = `.${pluginSlug}.staging-${txId}`;
+    // Publication backups live under the journal's tx backup dir. The
+    // journal records `backed_up` below, and startup recovery restores
+    // from exactly these paths after a crash in the publishing window.
+    const txBackupDir = path.join(distDir, `.tx-backup-${txId}`);
+
+    // Raw-byte durable write: recovery verifies the backup digest against
+    // the predecessor's preDigest, so the bytes must be preserved exactly
+    // (writeAtomicCacheFile would re-serialize JSON and change the digest).
+    const writeDurableBytes = async (filePath, bytes) => {
+      await fs.promises.mkdir(path.dirname(filePath), { recursive: true });
+      const handle = await fs.promises.open(filePath, "w", 0o644);
+      try {
+        await handle.writeFile(bytes);
+        await handle.sync();
+      } finally {
+        await handle.close();
+      }
+      await fsyncDir(path.dirname(filePath));
+    };
 
     const initialTxContext = {
       schemaVersion: DEPLOY_JOURNAL_SCHEMA_VERSION,
@@ -3182,6 +3234,12 @@ export async function runDirectDeployTransaction({
         receiptExistedBefore = true;
         receiptBackupStatus = "backed_up";
         receiptPreBytes = destBytes;
+        // The journal below promises this backup exists; create it before
+        // the promise is durable, or recovery cannot restore the receipt.
+        await writeDurableBytes(
+          path.join(txBackupDir, ".deploy-receipts", `${pluginSlug}.receipt.json`),
+          destBytes,
+        );
       }
 
       const receiptBytes = Buffer.from(JSON.stringify(receiptData, null, 2), "utf8");
@@ -3198,6 +3256,7 @@ export async function runDirectDeployTransaction({
         cacheStagedDigest = cachePreDigest;
         cacheExistedBefore = true;
         cacheBackupStatus = "backed_up";
+        await writeDurableBytes(path.join(txBackupDir, ".build-cache.json"), cBytes);
       }
 
       await txManager.update(async (state) => {
@@ -3265,6 +3324,9 @@ export async function runDirectDeployTransaction({
       if (!options.preserveBackup && cleanupComplete && fs.existsSync(journalFile)) {
         await fs.promises.rm(journalFile, { force: true });
       }
+      // Publication backups are consumed by the durable commit; nothing
+      // references them anymore (a leftover is also swept by recovery).
+      await fs.promises.rm(txBackupDir, { recursive: true, force: true }).catch(() => {});
 
       return {
         success: true,

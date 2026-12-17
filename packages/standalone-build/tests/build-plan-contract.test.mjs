@@ -266,3 +266,21 @@ test("P1-03: deriveResolvedProfile is the single mapping used by assembler and m
     "obfuscated",
   );
 });
+
+test("P1-03: functionPrefix is a first-class plan input bound into the fingerprint", () => {
+  const prefixed = createBuildPlan({ consumer: "demo", profile: "s", functionPrefix: "myplugin_" });
+  const plain = createBuildPlan({ consumer: "demo", profile: "s" });
+  assert.equal(prefixed.functionPrefix, "myplugin_");
+  assert.equal(plain.functionPrefix, null);
+  assert.notEqual(
+    prefixed.artifactIdentity.fingerprint,
+    plain.artifactIdentity.fingerprint,
+    "reserved prefix changes output and must change the fingerprint",
+  );
+});
+
+test("P1-03: functionPrefix rejects invalid patterns fail-closed", () => {
+  assert.throws(() => createBuildPlan({ consumer: "demo", functionPrefix: "no-trailing-underscore" }), /functionPrefix/);
+  assert.throws(() => createBuildPlan({ consumer: "demo", functionPrefix: "has space_" }), /functionPrefix/);
+  assert.throws(() => createBuildPlan({ consumer: "demo", functionPrefix: 42 }), /functionPrefix/);
+});

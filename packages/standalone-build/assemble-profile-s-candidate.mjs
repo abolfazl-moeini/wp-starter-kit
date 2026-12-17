@@ -200,6 +200,7 @@ export async function assembleProfileSCandidate(options = {}) {
         emitDistDir: options.emitDistDir ?? true,
         phpBin: options.phpBin,
         enforceTargetPhp: options.enforceTargetPhp,
+        functionPrefix: options.functionPrefix,
         frameworkFlatten: options.frameworkFlatten,
         frameworkStrip: options.frameworkStrip,
         frameworkMangle: options.frameworkMangle,
@@ -239,6 +240,7 @@ export async function assembleProfileSCandidate(options = {}) {
     stripComments: parsed.stripComments,
     phpBin: parsed.phpBin,
     enforceTargetPhp: parsed.enforceTargetPhp,
+    functionPrefix: options.functionPrefix,
     frozenClasses: options.frozenClasses,
     frozenFunctions: options.frozenFunctions,
     frozenConstants: options.frozenConstants,
@@ -258,12 +260,44 @@ export async function assembleProfileSCandidate(options = {}) {
       ["inlineFramework", options.inlineFramework, buildPlan.capabilities.inlineFramework],
       ["spaghetti", options.spaghetti, buildPlan.capabilities.spaghetti],
       ["obfuscate", options.obfuscate, buildPlan.capabilities.obfuscate],
+      ["frameworkFlatten", options.frameworkFlatten, buildPlan.capabilities.frameworkFlatten],
+      ["frameworkStrip", options.frameworkStrip, buildPlan.capabilities.frameworkStrip],
+      ["frameworkMangle", options.frameworkMangle, buildPlan.capabilities.frameworkMangle],
+      ["stripComments", options.stripComments, buildPlan.capabilities.stripComments],
+      ["functionPrefix", options.functionPrefix ?? null, buildPlan.functionPrefix ?? null],
       ["targetPhp", options.targetPhp || options.phpTarget, buildPlan.targetPhp],
+      ["phpBin", options.phpBin, buildPlan.phpBin],
+      ["enforceTargetPhp", options.enforceTargetPhp, buildPlan.enforceTargetPhp],
     ];
     for (const [field, optionValue, planValue] of planOptionChecks) {
       if (optionValue !== undefined && optionValue !== null && String(optionValue) !== String(planValue)) {
         throw new Error(
           `Conflicting assemble options: '${field}'=${optionValue} disagrees with buildPlan ${field}=${planValue}. ` +
+            "Pass either a buildPlan or individual options, not contradictory values for both.",
+        );
+      }
+    }
+    // Preservation inputs are execution-contract inputs: a nonempty
+    // individual list alongside a prebuilt plan would be silently dropped
+    // (createBuildPlan never runs on this path), bypassing the fail-closed
+    // nonempty-preservation rejection. Compare against the plan policy.
+    const PRESERVATION_OPTION_FIELDS = [
+      "frozenClasses",
+      "frozenFunctions",
+      "frozenConstants",
+      "frozenProperties",
+      "frozenMethods",
+      "frozenVars",
+      "gettextDomains",
+      "reflectionCallbacks",
+    ];
+    for (const field of PRESERVATION_OPTION_FIELDS) {
+      const optionValue = options[field];
+      if (optionValue === undefined || optionValue === null) continue;
+      const planValue = buildPlan.preservationPolicy?.[field];
+      if (JSON.stringify(optionValue) !== JSON.stringify(planValue)) {
+        throw new Error(
+          `Conflicting assemble options: '${field}'=${JSON.stringify(optionValue)} disagrees with buildPlan ${field}=${JSON.stringify(planValue)}. ` +
             "Pass either a buildPlan or individual options, not contradictory values for both.",
         );
       }
@@ -529,6 +563,17 @@ export async function assembleProfileSCandidate(options = {}) {
       const fwFlattenFlag = transformPolicy.frameworkFlatten ? "--framework-flatten=1" : "--framework-flatten=0";
       const fwStripFlag = transformPolicy.frameworkStrip ? "--framework-strip=1" : "--framework-strip=0";
       const fwMangleFlag = transformPolicy.frameworkMangle ? "--framework-mangle=1" : "--framework-mangle=0";
+      // Project-reserved global function prefix (build.config.json ->
+      // functionPrefix): frozen cross-artifact contract names. The identical
+      // array feeds --dump-map and --batch so execution cannot diverge.
+      const planFunctionPrefix = buildPlan.functionPrefix ?? options.functionPrefix ?? parsed.functionPrefix ?? null;
+      if (planFunctionPrefix !== null && planFunctionPrefix !== buildPlan.functionPrefix) {
+        throw new Error(
+          `Conflicting assemble options: 'functionPrefix'=${planFunctionPrefix} disagrees with buildPlan functionPrefix=${buildPlan.functionPrefix}. ` +
+            "Pass either a buildPlan or individual options, not contradictory values for both.",
+        );
+      }
+      const functionPrefixArgs = buildPlan.functionPrefix ? [`--function-prefix=${buildPlan.functionPrefix}`] : [];
 
       await exec("php", [
         "-d",
@@ -544,6 +589,7 @@ export async function assembleProfileSCandidate(options = {}) {
         fwFlattenFlag,
         fwStripFlag,
         fwMangleFlag,
+        ...functionPrefixArgs,
       ], {
         maxBuffer: 50 * 1024 * 1024,
       });
@@ -572,6 +618,7 @@ export async function assembleProfileSCandidate(options = {}) {
         fwFlattenFlag,
         fwStripFlag,
         fwMangleFlag,
+        ...functionPrefixArgs,
       ], {
         maxBuffer: 50 * 1024 * 1024,
       });

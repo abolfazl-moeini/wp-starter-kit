@@ -192,6 +192,7 @@ export function computePlanFingerprint(planData) {
       stripComments: Boolean(planData.capabilities?.stripComments),
     },
     targetPhp: planData.targetPhp,
+    functionPrefix: planData.functionPrefix || null,
     skipZip: Boolean(planData.skipZip),
     assetPolicy: {
       minifyAssets: Boolean(planData.assetPolicy?.minifyAssets),
@@ -238,10 +239,10 @@ export function deriveCapabilityTag(capabilities) {
  * policy verbatim to --dump-map, --batch, the artifact verifier, and the
  * manifest writer, so the observed transformation can never diverge from
  * the plan (P1-03). Defaults reproduce the historically shipped assembler
- * flag derivation exactly:
+ * flag derivation exactly, with the frameworkMangle contradiction resolved:
  *   flatten=spaghetti, mangle=obfuscate, strip=obfuscate,
  *   frameworkFlatten=inline&&obfuscate, frameworkStrip=inline,
- *   frameworkMangle=obfuscate.
+ *   frameworkMangle=inline&&obfuscate.
  * Explicit plan fields (frameworkFlatten/frameworkStrip/frameworkMangle/
  * stripComments) always win over the defaults.
  */
@@ -328,6 +329,7 @@ const ALLOWED_BUILD_PLAN_OPTIONS = new Set([
   "overwriteExistingMin",
   "skipZip",
   "stripComments",
+  "functionPrefix",
   "frozenClasses",
   "frozenFunctions",
   "frozenConstants",
@@ -513,6 +515,22 @@ export function createBuildPlan(rawOptions = {}) {
     stripComments,
   });
 
+  // Project-reserved global function prefix (e.g. "myplugin_"): functions
+  // with this prefix are frozen (never mangled) because they form a public
+  // cross-artifact contract (theme/plugin A calls plugin B's functions by
+  // name). Sourced from build.config.json -> functionPrefix; the transformer
+  // enforces the same pattern fail-closed. Null means no extra reservation.
+  let functionPrefix = null;
+  if (rawOptions.functionPrefix !== undefined && rawOptions.functionPrefix !== null) {
+    if (typeof rawOptions.functionPrefix !== "string" || !/^[A-Za-z_][A-Za-z0-9_]*_$/.test(rawOptions.functionPrefix)) {
+      throw new Error(
+        "BuildPlan option 'functionPrefix' must match ^[A-Za-z_][A-Za-z0-9_]*_$ (e.g. \"myplugin_\"), got " +
+          JSON.stringify(rawOptions.functionPrefix),
+      );
+    }
+    functionPrefix = rawOptions.functionPrefix;
+  }
+
   // Source / provider descriptors
   const source = Object.freeze({
     consumer,
@@ -595,6 +613,7 @@ export function createBuildPlan(rawOptions = {}) {
   const planFingerprint = computePlanFingerprint({
     consumer,
     capabilities,
+    functionPrefix,
     targetPhp,
     assetPolicy,
     preservationPolicy,
@@ -626,6 +645,7 @@ export function createBuildPlan(rawOptions = {}) {
     phpBin: rawOptions.phpBin ? String(rawOptions.phpBin) : null,
     enforceTargetPhp: Boolean(rawOptions.enforceTargetPhp),
     capabilities,
+    functionPrefix,
     source,
     assetPolicy,
     preservationPolicy,
@@ -668,6 +688,45 @@ export function validateBuildPlan(plan) {
   for (const flag of ["frameworkFlatten", "frameworkStrip", "frameworkMangle", "stripComments"]) {
     if (plan.capabilities[flag] !== undefined && typeof plan.capabilities[flag] !== "boolean") {
       throw new Error(`BuildPlan capability flag '${flag}' must be a boolean when present`);
+    }
+  }
+  if (plan.functionPrefix !== undefined && plan.functionPrefix !== null) {
+    if (typeof plan.functionPrefix !== "string" || !/^[A-Za-z_][A-Za-z0-9_]*_$/.test(plan.functionPrefix)) {
+      throw new Error(
+        "BuildPlan 'functionPrefix' must match ^[A-Za-z_][A-Za-z0-9_]*_$ (e.g. \"myplugin_\")",
+      );
+    }
+  }
+  // Preservation fail-closed (P1-03): the transformer pass does not yet
+  // transport plan-supplied freeze lists. Mirror the factory rejection so
+  // hand-built plans cannot bypass it via validateBuildPlan.
+  const PRESERVATION_POLICY_FIELDS = [
+    "frozenClasses",
+    "frozenFunctions",
+    "frozenConstants",
+    "frozenProperties",
+    "frozenMethods",
+    "frozenVars",
+    "gettextDomains",
+    "reflectionCallbacks",
+  ];
+  if (plan.preservationPolicy !== undefined) {
+    if (!plan.preservationPolicy || typeof plan.preservationPolicy !== "object" || Array.isArray(plan.preservationPolicy)) {
+      throw new Error("BuildPlan preservationPolicy must be an object when present");
+    }
+    for (const field of PRESERVATION_POLICY_FIELDS) {
+      const value = plan.preservationPolicy[field];
+      if (value === undefined || value === null) continue;
+      if (!Array.isArray(value)) {
+        throw new Error(`BuildPlan preservation policy '${field}' must be an array, got ${typeof value}`);
+      }
+      if (value.length > 0) {
+        throw new Error(
+          `BuildPlan preservation option '${field}' is not implemented by the transformer pass yet: ` +
+            `nonempty '${field}' (${value.length} entries) is rejected fail-closed instead of being silently ignored. ` +
+            "Remove the entries (source-derived preservation still applies) or wait for typed preservation transport.",
+        );
+      }
     }
   }
   if (!plan.artifactIdentity?.fingerprint) {

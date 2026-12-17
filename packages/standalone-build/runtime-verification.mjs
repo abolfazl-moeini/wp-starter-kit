@@ -107,6 +107,14 @@ async function runBounded(fn, { timeoutMs, signal, label }) {
     return await Promise.race([
       Promise.resolve().then(() => fn({ signal: controller.signal })),
       new Promise((_, reject) => {
+        // The parent signal may already be aborted: abort() has then already
+        // fired before this listener existed, and a later timeout abort() is
+        // a no-op on an aborted controller. Reject immediately in that case
+        // so a probe that ignores the signal cannot hang past the bound.
+        if (controller.signal.aborted) {
+          reject(controller.signal.reason);
+          return;
+        }
         controller.signal.addEventListener(
           "abort",
           () => reject(timedOut ? new Error(`${label} timed out after ${timeoutMs}ms`) : controller.signal.reason),
@@ -400,8 +408,14 @@ export function assertApprovedDeployDigest({
  */
 export function parseBuildIdentityPhp(content) {
   if (typeof content !== "string") return null;
-  const match = content.match(/'build_id'\s*=>\s*'([^']+)'/) || content.match(/"build_id"\s*=>\s*"([^"]+)"/);
-  return match ? match[1] : null;
+  // The assembler emits a single-quoted key with a JSON-encoded
+  // (double-quoted) value: `'build_id' => "...";`. Hand-written fixtures and
+  // older variants may quote both sides the same way, so accept every
+  // key/value quote combination instead of pinning one spelling.
+  const match = content.match(
+    /(?:'build_id'|"build_id")\s*=>\s*(?:'([^']+)'|"([^"]+)")/
+  );
+  return match ? (match[1] ?? match[2] ?? null) : null;
 }
 
 export function readEmbeddedBuildIdFromDir(pluginDir) {

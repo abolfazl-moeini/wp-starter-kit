@@ -104,7 +104,19 @@ class Settings_Save {
 					continue;
 				}
 
+				if ( array_key_exists( 'visible', $field_atts ) && false === $field_atts['visible'] ) {
+					if ( ! $reset && array_key_exists( $field_slug, $saved_settings ) ) {
+						$settings[ $field_slug ] = $saved_settings[ $field_slug ];
+					}
+					continue;
+				} // end if;
+
 				$existing_value = isset( $saved_settings[ $field_slug ] ) ? $saved_settings[ $field_slug ] : false;
+
+				if ( isset( $field_atts['value'] ) && $field_atts['value'] instanceof \Closure ) {
+					// Closure value was passed (e.g. dynamic callback or condition)
+					unset( $field_atts['value'] );
+				}
 
 				$field = new Field( $field_slug, $field_atts );
 
@@ -304,7 +316,7 @@ class Settings_Save {
 
 			foreach ( $subfields as $sub_key => $sub_atts ) {
 
-				unset( $sub_atts );
+				$sub_type = is_array( $sub_atts ) ? (string) ( $sub_atts['type'] ?? '' ) : '';
 
 				$post_key = rtrim( (string) $sub_key, '[]' );
 
@@ -312,7 +324,14 @@ class Settings_Save {
 					continue;
 				}
 
-				$row[ $post_key ] = $columns[ $post_key ][ $i ] ?? '';
+				$val = $columns[ $post_key ][ $i ] ?? '';
+				if ( 'url' === $sub_type && is_string( $val ) ) {
+					$val = function_exists( 'wpdev_sanitize_url' )
+						? wpdev_sanitize_url( $val )
+						: ( function_exists( 'esc_url_raw' ) ? esc_url_raw( str_replace( ' ', '%20', trim( $val ) ) ) : str_replace( ' ', '%20', trim( $val ) ) );
+				}
+
+				$row[ $post_key ] = $val;
 
 			} // end foreach;
 

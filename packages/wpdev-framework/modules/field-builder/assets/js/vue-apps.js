@@ -412,6 +412,7 @@ const loadApp = (element, app_id, callback = null) => {
           }
           if (el.type === "hidden" && el.closest(".wpdev-toggle")) {
             el.value = "0";
+            el.disabled = false;
             return;
           }
           if (!el.classList.contains("wp-editor-area")) {
@@ -504,6 +505,7 @@ const loadApp = (element, app_id, callback = null) => {
         if (typeof window.wpdev_init_sortable_repeaters === "function") {
           window.wpdev_init_sortable_repeaters(target.parentNode);
         }
+        wpdevSyncToggleHiddenInputs(clone);
       },
       remove_line($event, query) {
         const btn = $event && $event.currentTarget ? $event.currentTarget : null;
@@ -537,6 +539,7 @@ const loadApp = (element, app_id, callback = null) => {
               el.checked = false;
             } else if (el.type === "hidden" && el.closest(".wpdev-toggle")) {
               el.value = "0";
+              el.disabled = false;
             } else if (el.tagName === "SELECT") {
               el.selectedIndex = 0;
             } else {
@@ -975,6 +978,27 @@ const wpdev_init_gallery_fields = (context) => {
 };
 window.wpdev_init_gallery_fields = wpdev_init_gallery_fields;
 
+// Keep each .wpdev-toggle's hidden "0" fallback disabled when its checkbox
+// is checked (or disabled) so array-named repeater toggles (name="col[]") never
+// submit both "0" and "1" and shift subsequent repeater rows out of alignment.
+const wpdevSyncToggleHiddenInputs = (root) => {
+  const scope = root && typeof root.querySelectorAll === "function" ? root : document;
+  const toggles = scope.querySelectorAll(".wpdev-toggle");
+  for (let i = 0; i < toggles.length; i++) {
+    const toggle = toggles[i];
+    if (toggle.closest && (toggle.closest("[data-repeater-template]") || toggle.closest("fieldset:disabled"))) {
+      continue;
+    }
+    const checkbox = toggle.querySelector('input[type="checkbox"]');
+    const hidden = toggle.querySelector('input[type="hidden"]');
+    if (!checkbox || !hidden) {
+      continue;
+    }
+    hidden.disabled = Boolean(checkbox.checked || checkbox.disabled);
+  }
+};
+window.wpdev_sync_toggle_hidden_inputs = wpdevSyncToggleHiddenInputs;
+
 // A selection-limit wrapper that is not rendered (hidden by a v-show conditional
 // toggle or an inactive tab) is not part of the current submission intent and
 // must never silently block saving.
@@ -1209,6 +1233,7 @@ document.addEventListener("DOMContentLoaded", () => {
     if (typeof window.wpdev_init_gallery_fields === "function") {
       window.wpdev_init_gallery_fields();
     }
+    wpdevSyncToggleHiddenInputs(document);
   });
   // Delegated accordion toggle listener
   document.addEventListener("click", function(e) {
@@ -1419,6 +1444,18 @@ document.addEventListener("DOMContentLoaded", () => {
   if (typeof window.wpdev_init_gallery_fields === "function") {
     window.wpdev_init_gallery_fields();
   }
+  wpdevSyncToggleHiddenInputs(document);
+  document.addEventListener("change", function(e) {
+    const checkbox = e.target && e.target.closest ? e.target.closest('.wpdev-toggle input[type="checkbox"]') : null;
+    if (checkbox) {
+      wpdevSyncToggleHiddenInputs(checkbox.closest(".wpdev-toggle"));
+    }
+  });
+  document.addEventListener("submit", function(e) {
+    if (e.target && e.target.querySelectorAll) {
+      wpdevSyncToggleHiddenInputs(e.target);
+    }
+  }, true);
   // List/filter pages may enqueue vue-apps with zero [data-wpdev-app].
   // mounted() is the usual wpdev_on_load path — call it once when nothing mounts
   // so Flatpickr (and other widgets) still initialize.

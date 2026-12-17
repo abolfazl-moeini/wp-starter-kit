@@ -186,10 +186,10 @@ function stripPhpNoise(source) {
   return stripPhpComments(source).replace(/(['"])(?:\\.|(?!\1)[^\\])*\1/g, "''");
 }
 
-const GLOBAL_DECL_RE = /(?:^|\n)(?:abstract\s+|final\s+|readonly\s+)*(class|interface|trait|enum)\s+([A-Za-z_]\w*)/g;
-const GLOBAL_FUNC_RE = /(?:^|\n)(?:abstract\s+|final\s+)*function\s+([A-Za-z_]\w*)\s*\(/g;
-const CLASS_ALIAS_RE = /class_alias\s*\(/;
-const NAMESPACE_RE = /(?:^|\n)namespace\s+[\w\\]+;/;
+const GLOBAL_DECL_RE = /(?:^|[\n;{}]|\?>|<\?php)\s*(?:abstract\s+|final\s+|readonly\s+)*(class|interface|trait|enum)\s+([A-Za-z_]\w*)/gi;
+const GLOBAL_FUNC_RE = /(?:^|[\n;{}]|\?>|<\?php)\s*(?:abstract\s+|final\s+)*function\s+([A-Za-z_]\w*)\s*\(/gi;
+const CLASS_ALIAS_RE = /class_alias\s*\(/i;
+const NAMESPACE_RE = /(?:^|[\n;{}]|\?>|<\?php)\s*namespace\s+[\w\\]+\s*;/i;
 
 /**
  * Length-preserving code view: comments and string contents blanked to
@@ -209,6 +209,22 @@ function blankPhpCodeView(src) {
   let i = 0;
   while (i < src.length) {
     const c = src[i];
+    if (c === "<" && src.startsWith("<<<", i)) {
+      // Heredoc/nowdoc bodies are string content, not code: an unmatched
+      // brace or a `class` keyword inside one must not shift brace depth or
+      // fabricate declarations. Blank through the closing marker line
+      // (indented terminators are valid since PHP 7.3).
+      const open = /^<<<[ \t]*(?:'([A-Za-z_]\w*)'|"([A-Za-z_]\w*)"|([A-Za-z_]\w*))[ \t]*\r?\n/.exec(src.slice(i));
+      if (open) {
+        const label = open[1] || open[2] || open[3];
+        const bodyStart = i + open[0].length;
+        const closeMatch = new RegExp(`^[ \\t]*${label};?[ \\t]*\\r?$`, "m").exec(src.slice(bodyStart));
+        const end = closeMatch ? bodyStart + closeMatch.index + closeMatch[0].length : src.length;
+        blank(i, end);
+        i = end;
+        continue;
+      }
+    }
     if (c === "'" || c === '"') {
       const start = i;
       const quote = c;
@@ -269,9 +285,11 @@ const EXISTS_KIND_BY_FN = {
 function findAltSyntaxGuardRanges(view, stringSpans) {
   const ranges = [];
   const spanByStart = new Map(stringSpans.map((s) => [s.start, s.value]));
+  // `\class_exists`, `! class_exists` and the two-argument
+  // `class_exists('X', false)` spelling are all common guard forms.
   const patterns = [
-    { re: /\bif\s*\(\s*(!\s*)?(class_exists|interface_exists|trait_exists|enum_exists|function_exists)\s*\(\s*(['"])/g, reversed: false },
-    { re: /\bif\s*\(\s*(?:false|0)\s*===\s*(class_exists|interface_exists|trait_exists|enum_exists|function_exists)\s*\(\s*(['"])/g, reversed: true },
+    { re: /\bif\s*\(\s*(!\s*)?\\?(class_exists|interface_exists|trait_exists|enum_exists|function_exists)\s*\(\s*(['"])/g, reversed: false },
+    { re: /\bif\s*\(\s*(?:false|0)\s*===\s*\\?(class_exists|interface_exists|trait_exists|enum_exists|function_exists)\s*\(\s*(['"])/g, reversed: true },
   ];
   for (const { re, reversed } of patterns) {
     let m;
@@ -285,21 +303,22 @@ function findAltSyntaxGuardRanges(view, stringSpans) {
       // then the if-condition close paren and the alternative-syntax colon.
       let pos = quotePos + 1;
       while (pos < view.length && view[pos] !== "'" && view[pos] !== '"') pos++;
+      if (pos >= view.length) continue; // unterminated string: let lint fail
       pos++; // closing quote
       const rest = view.slice(pos);
-      const callMatch = rest.match(/^\s*\)\s*(===?\s*false\s*)?\)\s*:/);
+      const callMatch = rest.match(/^\s*(?:,\s*(?:false|true)\s*)?\)\s*(?:===?\s*false\s*)?\)\s*:/);
       if (!callMatch) continue;
-      const comparesFalse = Boolean(callMatch[1]);
+      const comparesFalse = /===?\s*false/.test(callMatch[0]);
       // A positive exists() only guards with an explicit === false; a
       // negated exists() guards only without one. Anything else proves
       // the opposite branch.
       if (negated === comparesFalse) continue;
       const colonPos = pos + callMatch[0].length;
-      const endifMatch = view.slice(colonPos).match(/\bendif\s*;/);
-      if (!endifMatch) continue;
+      const thenBranchEnd = findAltThenBranchEnd(view, colonPos);
+      if (thenBranchEnd === -1) continue;
       ranges.push({
         start: m.index,
-        end: colonPos + endifMatch.index,
+        end: thenBranchEnd,
         kind: EXISTS_KIND_BY_FN[kindFn],
         symbol: symbol.replace(/^\\+/, "").toLowerCase(),
       });
@@ -308,9 +327,57 @@ function findAltSyntaxGuardRanges(view, stringSpans) {
   return ranges;
 }
 
+/**
+ * End of the `if (...) :` then-branch that starts at `colonPos`: the matching
+ * `endif` (nested alternative-syntax ifs balanced) or the first top-level
+ * `else`/`elseif`, whichever comes first. Declarations in an `else` branch run
+ * exactly when the guarded symbol already exists, so they must not be
+ * exempted by the then-branch guard. Returns -1 when unbalanced.
+ */
+function findAltThenBranchEnd(view, colonPos) {
+  let depth = 0;
+  let i = colonPos;
+  while (i < view.length) {
+    const m = /\b(endif|elseif|else|if)\b/i.exec(view.slice(i));
+    if (!m) return -1;
+    const word = m[1].toLowerCase();
+    const at = i + m.index;
+    if (word === "if") {
+      // Only alternative-syntax `if (...):` nests a branch.
+      let p = at + 2;
+      while (p < view.length && view[p] !== "(") p++;
+      if (p >= view.length) return -1;
+      let parens = 0;
+      let q = p;
+      for (; q < view.length; q++) {
+        if (view[q] === "(") parens++;
+        else if (view[q] === ")") {
+          parens--;
+          if (parens === 0) { q++; break; }
+        }
+      }
+      while (q < view.length && /\s/.test(view[q])) q++;
+      if (view[q] === ":") depth++;
+      i = q;
+      continue;
+    }
+    if (word === "endif") {
+      if (depth === 0) return at;
+      depth--;
+      i = at + 5;
+      continue;
+    }
+    // else / elseif
+    if (depth === 0) return at;
+    i = at + word.length;
+  }
+  return -1;
+}
+
 function isEnclosedByAltGuard(offset, kind, symbol, ranges) {
   const needle = symbol.replace(/^\\+/, "").toLowerCase();
-  return ranges.some((r) => r.kind === kind && r.symbol === needle && offset > r.start && offset < r.end);
+  const kindNeedle = String(kind).toLowerCase();
+  return ranges.some((r) => r.kind === kindNeedle && r.symbol === needle && offset > r.start && offset < r.end);
 }
 
 /**
@@ -348,19 +415,29 @@ function collectGlobalSymbols(filePath, source, rawSource = source) {
     else if (view[i] === "}") depth = Math.max(0, depth - 1);
   }
   depthAt[view.length] = depth;
-  const reDecl = new RegExp(GLOBAL_DECL_RE.source, "g");
+  // The declaration regexes include their leading anchor (newline, ;, {,
+  // }, ?>, <?php) in match.index. Depth and guard checks must use the
+  // keyword position, not the anchor: `{\nfunction` anchors at `{`
+  // (depth 0) while the declaration sits at depth 1 and must stay excluded.
+  const keywordOffsetInMatch = (full, keyword) => {
+    const idx = full.toLowerCase().search(new RegExp(`\\b${keyword.toLowerCase()}\\b\\s*`));
+    return idx === -1 ? 0 : idx;
+  };
+  const reDecl = new RegExp(GLOBAL_DECL_RE.source, "gi");
   while ((match = reDecl.exec(view)) !== null) {
-    if (depthAt[match.index] > 0) continue;
     const kind = match[1];
     const sym = match[2];
-    if (!isEnclosedByAltGuard(match.index, kind, sym, guardRanges)) symbols.add(sym);
+    const declOffset = match.index + keywordOffsetInMatch(match[0], kind);
+    if (depthAt[declOffset] > 0) continue;
+    if (!isEnclosedByAltGuard(declOffset, kind, sym, guardRanges)) symbols.add(sym);
   }
-  const reFunc = new RegExp(GLOBAL_FUNC_RE.source, "g");
+  const reFunc = new RegExp(GLOBAL_FUNC_RE.source, "gi");
   while ((match = reFunc.exec(view)) !== null) {
-    if (depthAt[match.index] > 0) continue;
+    const declOffset = match.index + keywordOffsetInMatch(match[0], "function");
+    if (depthAt[declOffset] > 0) continue;
     const sym = match[1];
-    if (sym && !["if", "foreach", "for", "while", "switch", "function"].includes(sym)) {
-      if (!isEnclosedByAltGuard(match.index, "function", sym, guardRanges)) symbols.add(sym);
+    if (sym && !["if", "foreach", "for", "while", "switch", "function"].includes(sym.toLowerCase())) {
+      if (!isEnclosedByAltGuard(declOffset, "function", sym, guardRanges)) symbols.add(sym);
     }
   }
   return { symbols, hasAliasCall: CLASS_ALIAS_RE.test(effectiveRaw) };
@@ -514,6 +591,34 @@ function scanPluginForCoexistence(pluginDir) {
  * Audit the artifact content. `root` is the plugin folder (extracted or given).
  * Returns { findings: [{check, severity, message}], stats }.
  */
+function sanitizeStraussTargetDir(raw) {
+  const v = String(raw ?? "vendor-prefixed");
+  if (path.isAbsolute(v)) {
+    const err = new Error(
+      `Strauss target_directory '${v}' is absolute; refusing to audit scoping blind.`
+    );
+    err.code = "STRAUSS_TRAVERSAL";
+    throw err;
+  }
+  const norm = path.posix.normalize(v.replace(/\\/g, "/"));
+  if (norm === ".." || norm.startsWith("../") || norm.includes("/../") || norm.endsWith("/..")) {
+    const err = new Error(
+      `Strauss target_directory '${v}' escapes the artifact root; refusing to audit scoping blind.`
+    );
+    err.code = "STRAUSS_TRAVERSAL";
+    throw err;
+  }
+  const trimmed = norm.replace(/^\/+|\/+$/g, "");
+  if (!trimmed || trimmed === "." ) return "vendor-prefixed";
+  return trimmed;
+}
+
+function isPathInsideRoot(root, target) {
+  const resolvedRoot = path.resolve(root) + path.sep;
+  const resolvedTarget = path.resolve(target);
+  return resolvedTarget === path.resolve(root) || resolvedTarget.startsWith(resolvedRoot);
+}
+
 function auditArtifactTree(root, { artifactSlug }) {
   const findings = [];
   const stats = { files: 0, phpFiles: 0, vendorFiles: 0 };
@@ -662,26 +767,44 @@ function auditArtifactTree(root, { artifactSlug }) {
       // shipped vendor tree then carries only first-party/wpdev code.
       if (Array.isArray(strauss?.packages) && strauss.packages.length > 0) {
         needsPrefix = true;
-        prefixTarget = strauss.target_directory || prefixTarget;
+        prefixTarget = sanitizeStraussTargetDir(strauss.target_directory || prefixTarget);
       }
     } catch (err) {
+      // Sanitizer throws fail-closed on traversal; surface as fatal.
+      if (err?.code === "STRAUSS_TRAVERSAL") {
+        findings.push({
+          check: "scoping",
+          severity: "fatal",
+          message: err.message,
+        });
+      } else {
+        findings.push({
+          check: "scoping",
+          severity: "fatal",
+          message:
+            `composer.json is present but unreadable (${err.message}); Strauss scoping configuration cannot be verified. ` +
+            "Refusing to audit scoping blind.",
+        });
+      }
+    }
+  }
+  if (needsPrefix) {
+    const prefixAutoload = path.join(root, prefixTarget, "autoload.php");
+    if (!isPathInsideRoot(root, prefixAutoload)) {
+      findings.push({
+        check: "scoping",
+        severity: "fatal",
+        message: `Strauss target_directory '${prefixTarget}/' escapes the artifact root; refusing to audit scoping blind.`,
+      });
+    } else if (!existsSync(prefixAutoload)) {
       findings.push({
         check: "scoping",
         severity: "fatal",
         message:
-          `composer.json is present but unreadable (${err.message}); Strauss scoping configuration cannot be verified. ` +
-          "Refusing to audit scoping blind.",
+          `Strauss scoping is configured (target '${prefixTarget}/') but '${prefixTarget}/autoload.php' is missing. ` +
+          `Co-installed consumers sharing dependencies will collide on unscoped symbols.`,
       });
     }
-  }
-  if (needsPrefix && !existsSync(path.join(root, prefixTarget, "autoload.php"))) {
-    findings.push({
-      check: "scoping",
-      severity: "fatal",
-      message:
-        `Strauss scoping is configured (target '${prefixTarget}/') but '${prefixTarget}/autoload.php' is missing. ` +
-        `Co-installed consumers sharing dependencies will collide on unscoped symbols.`,
-    });
   }
 
   return { findings, stats, allFiles };

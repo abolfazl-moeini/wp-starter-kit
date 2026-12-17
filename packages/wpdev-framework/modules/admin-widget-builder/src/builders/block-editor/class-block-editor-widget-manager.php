@@ -68,7 +68,8 @@ class Block_Editor_Widget_Manager {
 	 */
 	public function is_block_preview($is_preview) {
 
-		if (defined('REST_REQUEST') && true === REST_REQUEST && 'edit' === filter_input(INPUT_GET, 'context', FILTER_SANITIZE_STRING)) {
+		// phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Core REST block preview context flag.
+		if (defined('REST_REQUEST') && true === REST_REQUEST && isset($_GET['context']) && 'edit' === sanitize_key(wp_unslash((string) $_GET['context']))) {
 
 			$is_preview = true;
 

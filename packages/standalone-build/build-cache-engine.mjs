@@ -899,6 +899,22 @@ export async function recoverInterruptedDeployment({
       logger.log?.(`🔎 Runtime recovery proof verified for '${target.consumer}' (${contextLabel}, buildId=${expectedBuildId})`);
     }
   };
+
+  // Whether a target with no backup on disk is provably the predecessor
+  // (never swapped, or already restored) rather than a lost candidate.
+  const isProvablyPredecessorOnDisk = async (target) => {
+    if (!fs.existsSync(target.targetDir)) return false;
+    // The intent phase is journaled before the atomic rename: if the
+    // backup is absent at this phase, the rename never happened.
+    if (target.phase === "backup_rename_intent") return true;
+    if (!target.candidateManifestDigest) return false;
+    try {
+      const report = await verifyArtifactManifest({ rootDir: target.targetDir, consumer: target.consumer });
+      return report.status === "valid" && report.manifestDigest !== target.candidateManifestDigest;
+    } catch {
+      return false;
+    }
+  };
   if (!fs.existsSync(journalFile)) {
     return { recovered: false, clean: true, reason: "No active deploy journal found" };
   }
@@ -1001,16 +1017,32 @@ export async function recoverInterruptedDeployment({
   if (journal.phase === "cleanup_complete" || journal.phase === "rolled_back") {
     // If the previous process died after disk restore but before runtime
     // proof, complete the proof now instead of trusting disk state alone.
+    // Terminal journals must never brick future runs: backups are already
+    // purged (cleanup_complete) or consumed (rolled_back), so a probe
+    // outage is recorded as a warning and the journal is still cleared.
+    // Active (non-terminal) recovery paths remain fail-closed.
     if (journal.phase === "rolled_back" && journal.error?.runtimeRecovery !== "recovered-verified") {
-      await probeRecoveredRuntime(
-        derived.targets.filter((t) => t.preExisting && fs.existsSync(t.targetDir)),
-        "rolled_back",
-      );
+      try {
+        await probeRecoveredRuntime(
+          derived.targets.filter((t) => t.preExisting && fs.existsSync(t.targetDir)),
+          "rolled_back",
+        );
+      } catch (terminalProbeErr) {
+        logger.warn?.(
+          `⚠️ Terminal rolled_back journal ${journal.txId}: serving-runtime proof unavailable (${terminalProbeErr.message}); clearing journal, disk state already restored`
+        );
+      }
     } else if (journal.phase === "cleanup_complete") {
-      await probeRecoveredRuntime(
-        derived.targets.filter((t) => fs.existsSync(t.targetDir)),
-        "cleanup_complete",
-      );
+      try {
+        await probeRecoveredRuntime(
+          derived.targets.filter((t) => fs.existsSync(t.targetDir)),
+          "cleanup_complete",
+        );
+      } catch (terminalProbeErr) {
+        logger.warn?.(
+          `⚠️ Terminal cleanup_complete journal ${journal.txId}: serving-runtime proof unavailable (${terminalProbeErr.message}); clearing journal, backups already purged`
+        );
+      }
     }
     // Verify zero residues
     if (fs.existsSync(derived.txStagingDir)) await rm(derived.txStagingDir, { recursive: true, force: true });
@@ -1077,16 +1109,31 @@ export async function recoverInterruptedDeployment({
         const alreadyRestored = ["rolled_back", "restored", "cleaned_up"].includes(target.phase);
         if (!alreadyRestored && target.phase !== "prepared") {
           if (!fs.existsSync(target.backupDir)) {
-            throw new Error(`Rollback failed: Pre-existing backup directory missing for '${target.consumer}' at ${target.backupDir}`);
+            // A crash can leave a non-terminal phase in two states where no
+            // backup exists but the disk is already correct:
+            //  - `backup_rename_intent` is journaled BEFORE the atomic
+            //    rename; a missing backup proves the rename never ran;
+            //  - the inner rollback renamed the backup over the target and
+            //    died before publishing `rolled_back`.
+            // Prove the target on disk is not the candidate before treating
+            // this as recovered; otherwise the backup really is lost.
+            const predecessorOnDisk = await isProvablyPredecessorOnDisk(target);
+            if (!predecessorOnDisk) {
+              throw new Error(`Rollback failed: Pre-existing backup directory missing for '${target.consumer}' at ${target.backupDir}`);
+            }
+            logger.warn?.(
+              `⚠️ Recovery: backup already consumed for '${target.consumer}' at phase '${target.phase}'; target on disk is the predecessor, continuing rollback`
+            );
+          } else {
+            const bStat = await lstat(target.backupDir);
+            if (bStat.isSymbolicLink() || !bStat.isDirectory()) {
+              throw new Error(`Rollback failed: Backup directory for '${target.consumer}' is not a regular directory`);
+            }
+            if (fs.existsSync(target.targetDir)) {
+              await rm(target.targetDir, { recursive: true, force: true });
+            }
+            await rename(target.backupDir, target.targetDir);
           }
-          const bStat = await lstat(target.backupDir);
-          if (bStat.isSymbolicLink() || !bStat.isDirectory()) {
-            throw new Error(`Rollback failed: Backup directory for '${target.consumer}' is not a regular directory`);
-          }
-          if (fs.existsSync(target.targetDir)) {
-            await rm(target.targetDir, { recursive: true, force: true });
-          }
-          await rename(target.backupDir, target.targetDir);
         }
       } else {
         if (target.phase !== "prepared" && fs.existsSync(target.targetDir)) {
@@ -1204,11 +1251,29 @@ export async function recoverInterruptedDeployment({
     await fsyncDir(distDir);
 
     // Disk is restored; recovery is only complete once the serving pool
-    // proves it executes the restored predecessor again.
-    await probeRecoveredRuntime(
-      derived.targets.filter((t) => t.preExisting && fs.existsSync(t.targetDir)),
-      "uncommitted-rollback",
-    );
+    // proves it executes the restored predecessor again. A transient
+    // probe outage after a good disk restore must not escalate to
+    // rollback_failed (permanent halt): record recovery-needed and still
+    // mark rolled_back, matching the direct-transaction catch behavior.
+    let runtimeRecoveryNeeded = null;
+    try {
+      await probeRecoveredRuntime(
+        derived.targets.filter((t) => t.preExisting && fs.existsSync(t.targetDir)),
+        "uncommitted-rollback",
+      );
+    } catch (recoveryProbeErr) {
+      runtimeRecoveryNeeded = recoveryProbeErr.message;
+      logger.error?.(
+        `EMERGENCY: Disk restored for uncommitted transaction ${journal.txId} but serving-runtime proof unavailable: ${recoveryProbeErr.message}`
+      );
+      journal.error = {
+        message: `Disk restored but serving-runtime proof unavailable: ${recoveryProbeErr.message}`,
+        stack: recoveryProbeErr.stack,
+        failedPhase: "rolling_back",
+        timestamp: new Date().toISOString(),
+        runtimeRecovery: "recovery-needed",
+      };
+    }
 
     journal.phase = "rolled_back";
     journal.revision += 1;
@@ -1220,6 +1285,9 @@ export async function recoverInterruptedDeployment({
     await rm(journalFile, { force: true });
     await fsyncDir(distDir);
 
+    if (runtimeRecoveryNeeded) {
+      return { recovered: true, txId: journal.txId, runtimeRecovery: "recovery-needed", recoveryError: runtimeRecoveryNeeded };
+    }
     return { recovered: true, txId: journal.txId };
   } catch (err) {
     journal.phase = "rollback_failed";
@@ -2197,8 +2265,14 @@ export async function validateCachedTargetArtifact({
     }
     if (
       requireExactTarget &&
+      expectedTargetEvidence?.resolvedVersion &&
+      !te.resolvedVersion
+    ) {
+      return `${where} carries no verifier version identity (resolvedVersion missing) and cannot satisfy exact-target enforcement`;
+    }
+    if (
+      requireExactTarget &&
       expectedTargetEvidence?.binDigest &&
-      te.binDigest &&
       te.binDigest !== expectedTargetEvidence.binDigest
     ) {
       return `${where} verifying interpreter identity mismatch (binDigest differs)`;

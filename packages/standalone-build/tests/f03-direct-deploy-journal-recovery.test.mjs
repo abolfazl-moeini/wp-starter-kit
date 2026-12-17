@@ -286,19 +286,20 @@ test("F03/P1-02 G2: interrupted recovery probes the restored predecessor identit
     const journalFile = path.join(distDir, ".deploy-journal.json");
     assert.equal(fs.existsSync(journalFile), true, "Interrupted journal must exist");
 
-    // Stale serving identity after disk restore: recovery must fail closed
-    // instead of declaring the rollback complete.
-    await assert.rejects(
-      recoverInterruptedDeployment({
-        journalFile,
-        pluginsDir,
-        distDir,
-        runtimeProbe: async () => ({ buildId: "build-STALE", consumer: pluginName, ready: true }),
-      }),
-      /Runtime identity mismatch|Rollback failed/,
-    );
+    // Stale serving identity after disk restore: disk is restored, web proof
+    // is recorded as recovery-needed (not rollback_failed permanent halt),
+    // matching the direct-transaction catch behavior. Future runs stay clean.
+    const result = await recoverInterruptedDeployment({
+      journalFile,
+      pluginsDir,
+      distDir,
+      runtimeProbe: async () => ({ buildId: "build-STALE", consumer: pluginName, ready: true }),
+    });
+    assert.equal(result.recovered, true);
+    assert.equal(result.runtimeRecovery, "recovery-needed");
     const contentAfterStale = await readFile(path.join(targetDir, `${pluginName}.php`), "utf8");
     assert.ok(contentAfterStale.includes("v1-healthy"), "Disk restore still happened before the failed proof");
+    assert.equal(fs.existsSync(journalFile), false, "Terminal rolled_back journal must clear so future runs are not bricked");
   } finally {
     await rm(tmpRoot, { recursive: true, force: true }).catch(() => {});
   }
@@ -493,6 +494,118 @@ test("F03/P1-02: receipt-window failure with stale predecessor proof records rec
     assert.ok(content.includes("v1"), "disk predecessor must be restored");
     assert.equal(err.runtimeRecovery?.status, "recovery-needed");
     assert.equal(err.runtimeRecovery?.previousBuildId, "build-sample-v1");
+  } finally {
+    await rm(tmpRoot, { recursive: true, force: true }).catch(() => {});
+  }
+});
+
+test("F03/P1-02: recovery accepts a backup_rename_intent journal where the backup rename never happened", async () => {
+  const tmpRoot = await mkdtemp(path.join(os.tmpdir(), "f03-intent-recovery-"));
+  try {
+    const pluginsDir = path.join(tmpRoot, "plugins");
+    const distDir = path.join(tmpRoot, "dist");
+    const journalFile = path.join(distDir, ".deploy-journal.json");
+    const pluginName = "sample-standalone-plugin";
+    const targetDir = path.join(pluginsDir, pluginName);
+    const txId = "tx-1725178000000-intentcrash";
+    await mkdir(targetDir, { recursive: true });
+    await mkdir(distDir, { recursive: true });
+    await writeFile(path.join(targetDir, `${pluginName}.php`), "<?php echo 'v1-intact';");
+
+    // The intent phase is journaled BEFORE the atomic rename. A crash in
+    // that window leaves an intact target and no backup: recovery must not
+    // declare rollback_failed (which halts every future run).
+    await writeFile(
+      journalFile,
+      JSON.stringify(
+        {
+          schemaVersion: 2,
+          txId,
+          revision: 2,
+          createdAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString(),
+          phase: "prepared",
+          targets: [
+            {
+              consumer: pluginName,
+              preExisting: true,
+              phase: "backup_rename_intent",
+              backupToken: `.${pluginName}.backup-${txId}`,
+              stagingToken: `.${pluginName}.staging-${txId}`,
+              candidateZipSha: "a".repeat(64),
+              candidateManifestDigest: "b".repeat(64),
+            },
+          ],
+          publication: { receipts: {}, cache: null, backupsPurged: false },
+          error: null,
+        },
+        null,
+        2,
+      ),
+      "utf8",
+    );
+
+    const result = await recoverInterruptedDeployment({ journalFile, pluginsDir, distDir });
+
+    assert.equal(result.recovered, true);
+    const content = await readFile(path.join(targetDir, `${pluginName}.php`), "utf8");
+    assert.ok(content.includes("v1-intact"), "untouched predecessor must survive recovery");
+    assert.equal(fs.existsSync(journalFile), false, "recovered journal must be cleared");
+  } finally {
+    await rm(tmpRoot, { recursive: true, force: true }).catch(() => {});
+  }
+});
+
+test("F03/P1-02: receipt and cache backups promised by the journal exist before the publishing phase", async () => {
+  const tmpRoot = await mkdtemp(path.join(os.tmpdir(), "f03-publication-backup-"));
+  try {
+    const pluginsDir = path.join(tmpRoot, "plugins");
+    const distDir = path.join(tmpRoot, "dist");
+    const pluginName = "sample-standalone-plugin";
+    const targetDir = path.join(pluginsDir, pluginName);
+    await writeV1Target({ targetDir, pluginName, buildId: "build-sample-v1" });
+
+    // Predecessor receipt + cache that recovery must be able to restore.
+    const receiptsDir = path.join(distDir, ".deploy-receipts");
+    await mkdir(receiptsDir, { recursive: true });
+    const receiptFile = path.join(receiptsDir, `${pluginName}.receipt.json`);
+    const receiptText = JSON.stringify({ consumer: pluginName, marker: "predecessor-receipt" }, null, 2);
+    await writeFile(receiptFile, receiptText, "utf8");
+    const cacheFile = path.join(distDir, ".build-cache.json");
+    const cacheText = JSON.stringify({ marker: "predecessor-cache" }, null, 2) + "\n";
+    await writeFile(cacheFile, cacheText, "utf8");
+
+    const { zipPath } = await createCandidateWithManifest({
+      tmpRoot,
+      pluginName,
+      version: "v2",
+      buildId: "build-sample-v2",
+    });
+
+    await assert.rejects(
+      runDirectDeployTransaction({
+        zipPath,
+        pluginSlug: pluginName,
+        options: {
+          contentRoot: tmpRoot,
+          pluginsDir,
+          distDir,
+          injectFailure: "after_receipt_before_commit",
+        },
+      }),
+      /Injected failure after receipt publish, before journal commit/,
+    );
+
+    const journal = JSON.parse(await readFile(path.join(distDir, ".deploy-journal.json"), "utf8"));
+    const txBackupDir = path.join(distDir, `.tx-backup-${journal.txId}`);
+    const receiptBackup = await readFile(path.join(txBackupDir, ".deploy-receipts", `${pluginName}.receipt.json`), "utf8");
+    assert.equal(receiptBackup, receiptText, "predecessor receipt bytes must be backed up exactly");
+    const cacheBackup = await readFile(path.join(txBackupDir, ".build-cache.json"), "utf8");
+    assert.equal(cacheBackup, cacheText, "predecessor cache bytes must be backed up exactly");
+
+    // The journal must not claim a backup that does not exist.
+    assert.equal(journal.publication.receipts[pluginName].backupStatus, "backed_up");
+    assert.equal(journal.publication.cache.backupStatus, "backed_up");
   } finally {
     await rm(tmpRoot, { recursive: true, force: true }).catch(() => {});
   }
