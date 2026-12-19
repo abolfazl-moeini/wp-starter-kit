@@ -52,8 +52,22 @@
             jQuery('#wpdev-template-' + option.model).html() :
             jQuery('#wpdev-template-default').html();
 
-          const template = _.template(template_html, {
-            interpolate: /\{\{(.+?)\}\}/g,
+          const safe_template_html = String(template_html || '').replace(/\{\{([\s\S]+?)\}\}/g, function(__, expr) {
+            const trimmed = String(expr).trim();
+            if (! trimmed) {
+              return '';
+            }
+            if (/^_\.escape\s*\(/.test(trimmed)) {
+              return '{{ ' + trimmed + ' }}';
+            }
+            if (/\b(?:avatar|image)\b/.test(trimmed)) {
+              return '{{ (function(__v){ return String(__v == null ? "" : __v).replace(/<script[\\s\\S]*?<\\/script>/gi, "").replace(/\\son[a-z]+\\s*=\\s*(?:"[^"]*"|\'[^\']*\'|[^\\s>]+)/gi, "").replace(/(href|src)\\s*=\\s*(["\'])\\s*(?:javascript|vbscript|data\\s*:\\s*text\\/html)[^"\']*\\2/gi, "$1=$2#$2"); })(' + trimmed + ') }}';
+            }
+            return '{{ _.escape(String((' + trimmed + ') == null ? "" : (' + trimmed + '))) }}';
+          });
+
+          const template = _.template(safe_template_html, {
+            interpolate: /\{\{([\s\S]+?)\}\}/g,
           });
 
           return template(option);
@@ -134,13 +148,38 @@
 
     register_commands(wpdev_jumper_vars.commands || []);
 
-    const is_local_url = function(url) {
-
+    const is_safe_http_url = function(url) {
       if (! url || typeof url !== 'string') {
         return false;
       }
+      try {
+        const parsed = new URL(url, window.location.origin);
+        return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+      } catch (e) {
+        return false;
+      }
+    };
 
-      return url.toLowerCase().indexOf(wpdev_jumper_vars.base_url) >= 0 || url.toLowerCase().indexOf(wpdev_jumper_vars.network_base_url) >= 0;
+    const is_local_url = function(url) {
+
+      if (! is_safe_http_url(url)) {
+        return false;
+      }
+
+      try {
+        const target = new URL(url, window.location.origin);
+        const candidates = [wpdev_jumper_vars.base_url, wpdev_jumper_vars.network_base_url].filter(Boolean);
+        return candidates.some(function(base) {
+          try {
+            const baseParsed = new URL(base, window.location.origin);
+            return target.origin === baseParsed.origin && target.pathname.indexOf(baseParsed.pathname.replace(/\/$/, '')) === 0;
+          } catch (err) {
+            return false;
+          }
+        });
+      } catch (e) {
+        return false;
+      }
 
     }; // end is_local_url
 
@@ -166,7 +205,7 @@
             return;
           }
 
-          if (res.data.redirect) {
+          if (res.data.redirect && is_safe_http_url(res.data.redirect)) {
             window.location.href = res.data.redirect;
             $('#wpdev-jumper .wpdev-jumper-redirecting').show();
             return;
@@ -207,9 +246,9 @@
 
         $(this).parent().parent().find('.wpdev-jumper-redirecting').show();
 
-      } else {
+      } else if (is_safe_http_url(target_url)) {
 
-        window.open(target_url, '_blank');
+        window.open(target_url, '_blank', 'noopener,noreferrer');
 
         $($jumper.parent()).hide();
 

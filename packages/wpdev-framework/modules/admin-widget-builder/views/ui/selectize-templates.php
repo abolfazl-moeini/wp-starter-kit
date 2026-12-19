@@ -18,9 +18,9 @@
 
     <div>
 
-      <span class="wpdev-block">{{ display_name }} (#{{ ID }})</span>
+      <span class="wpdev-block">{{ _.escape(String(typeof display_name !== 'undefined' && display_name !== null ? display_name : '')) }} (#{{ _.escape(String(typeof ID !== 'undefined' && ID !== null ? ID : '')) }})</span>
 
-      <small>{{ typeof user_email !== 'undefined' ? user_email : '<?php _e('Undefined'); ?>' }}</small>
+      <small>{{ _.escape(String(typeof user_email !== 'undefined' && user_email !== null ? user_email : '<?php echo esc_js(__('Undefined', 'wpdev')); ?>')) }}</small>
 
     </div>
 
@@ -42,9 +42,9 @@
 
     <div>
 
-      <span class="wpdev-block">{{ display_name }} (#{{ id }})</span>
+      <span class="wpdev-block">{{ _.escape(String(typeof display_name !== 'undefined' && display_name !== null ? display_name : '')) }} (#{{ _.escape(String(typeof id !== 'undefined' && id !== null ? id : '')) }})</span>
 
-      <small>{{ typeof user_email !== 'undefined' ? user_email : '<?php _e('Undefined'); ?>' }}</small>
+      <small>{{ _.escape(String(typeof user_email !== 'undefined' && user_email !== null ? user_email : '<?php echo esc_js(__('Undefined', 'wpdev')); ?>')) }}</small>
 
     </div>
 
@@ -66,11 +66,11 @@
 
     <div>
 
-      <span class="wpdev-block">{{ reference_code }} (#{{ id }})</span>
+      <span class="wpdev-block">{{ _.escape(String(typeof reference_code !== 'undefined' && reference_code !== null ? reference_code : '')) }} (#{{ _.escape(String(typeof id !== 'undefined' && id !== null ? id : '')) }})</span>
 
-      <small>Customer: {{ customer.display_name }}</small><br>
+      <small>Customer: {{ _.escape(String(typeof customer !== 'undefined' && customer && customer.display_name ? customer.display_name : '')) }}</small><br>
 
-      <small>{{ formatted_price }}</small>
+      <small>{{ _.escape(String(typeof formatted_price !== 'undefined' && formatted_price !== null ? formatted_price : '')) }}</small>
 
     </div>
 
@@ -92,9 +92,9 @@
 
     <div>
 
-      <span class="wpdev-block">{{ title }}</span>
+      <span class="wpdev-block">{{ _.escape(String(typeof title !== 'undefined' && title !== null ? title : '')) }}</span>
 
-      <small>{{ siteurl }}</small><br>
+      <small>{{ _.escape(String(typeof siteurl !== 'undefined' && siteurl !== null ? siteurl : '')) }}</small><br>
 
     </div>
 
@@ -110,11 +110,11 @@
 
     <div>
 
-      <span class="wpdev-block">{{ title }}</span>
+      <span class="wpdev-block">{{ _.escape(String(typeof title !== 'undefined' && title !== null ? title : '')) }}</span>
 
-      <small>{{ section_title }}</small><br>
+      <small>{{ _.escape(String(typeof section_title !== 'undefined' && section_title !== null ? section_title : '')) }}</small><br>
 
-      <small>{{ desc }}</small>
+      <small>{{ _.escape(String(typeof desc !== 'undefined' && desc !== null ? desc : '')) }}</small>
 
     </div>
 
@@ -136,9 +136,9 @@
 
     <div>
 
-      <span class="wpdev-block">{{ typeof name !== 'undefined' ? name : (typeof post_title !== 'undefined' ? post_title : '') }}{{ (typeof ID !== 'undefined' && ID) ? ' (#' + ID + ')' : ((typeof id !== 'undefined' && id) ? ' (#' + id + ')' : '') }}{{ typeof type !== 'undefined' && type ? ' (' + type + ')' : '' }}</span>
+      <span class="wpdev-block">{{ _.escape(String(typeof name !== 'undefined' ? name : (typeof post_title !== 'undefined' ? post_title : ''))) }}{{ _.escape(String((typeof ID !== 'undefined' && ID) ? ' (#' + ID + ')' : ((typeof id !== 'undefined' && id) ? ' (#' + id + ')' : ''))) }}{{ _.escape(String(typeof type !== 'undefined' && type ? ' (' + type + ')' : '')) }}</span>
 
-      <small>{{ formatted_price }}</small>
+      <small>{{ _.escape(String(typeof formatted_price !== 'undefined' && formatted_price !== null ? formatted_price : '')) }}</small>
 
     </div>
 
@@ -160,9 +160,9 @@
 
     <div>
 
-      <span class="wpdev-block">{{ typeof name !== 'undefined' ? name : (typeof post_title !== 'undefined' ? post_title : '') }}{{ (typeof ID !== 'undefined' && ID) ? ' (#' + ID + ')' : ((typeof id !== 'undefined' && id) ? ' (#' + id + ')' : '') }}{{ typeof type !== 'undefined' && type ? ' (' + type + ')' : '' }}</span>
+      <span class="wpdev-block">{{ _.escape(String(typeof name !== 'undefined' ? name : (typeof post_title !== 'undefined' ? post_title : ''))) }}{{ _.escape(String((typeof ID !== 'undefined' && ID) ? ' (#' + ID + ')' : ((typeof id !== 'undefined' && id) ? ' (#' + id + ')' : ''))) }}{{ _.escape(String(typeof type !== 'undefined' && type ? ' (' + type + ')' : '')) }}</span>
 
-      <small>{{ formatted_price }}</small>
+      <small>{{ _.escape(String(typeof formatted_price !== 'undefined' && formatted_price !== null ? formatted_price : '')) }}</small>
 
     </div>
 
@@ -178,9 +178,9 @@
 
     <div>
 
-      <span class="wpdev-block">{{ text }}</span>
+      <span class="wpdev-block">{{ _.escape(String(typeof text !== 'undefined' && text !== null ? text : '')) }}</span>
 
-      <small><?php _e('Network Admin', 'wpdev'); ?> &rarr; {{ group }}</small>
+      <small><?php _e('Network Admin', 'wpdev'); ?> &rarr; {{ _.escape(String(typeof group !== 'undefined' && group !== null ? group : '')) }}</small>
 
     </div>
 
@@ -196,9 +196,9 @@
 
     <div>
 
-      <span class="wpdev-block">{{ title }}</span>
+      <span class="wpdev-block">{{ _.escape(String(typeof title !== 'undefined' && title !== null ? title : '')) }}</span>
 
-      <small>{{ group_label }}</small>
+      <small>{{ _.escape(String(typeof group_label !== 'undefined' && group_label !== null ? group_label : '')) }}</small>
 
     </div>
 
@@ -214,9 +214,9 @@
 
     <div>
 
-      <span class="wpdev-block">{{ code }} (#{{ id }})</span>
+      <span class="wpdev-block">{{ _.escape(String(typeof code !== 'undefined' && code !== null ? code : '')) }} (#{{ _.escape(String(typeof id !== 'undefined' && id !== null ? id : '')) }})</span>
 
-      <small>{{ discount_description }}</small>
+      <small>{{ _.escape(String(typeof discount_description !== 'undefined' && discount_description !== null ? discount_description : '')) }}</small>
 
     </div>
 
@@ -232,7 +232,7 @@
 
     <div>
 
-      <span class="wpdev-block">{{ domain }}</span>
+      <span class="wpdev-block">{{ _.escape(String(typeof domain !== 'undefined' && domain !== null ? domain : '')) }}</span>
 
       <small><?php _e('Mapped Domain', 'wpdev'); ?></small>
 
@@ -250,9 +250,9 @@
 
     <div>
 
-      <span class="wpdev-block">{{ name }}</span>
+      <span class="wpdev-block">{{ _.escape(String(typeof name !== 'undefined' && name !== null ? name : '')) }}</span>
 
-      <small>{{ webhook_url }}</small>
+      <small>{{ _.escape(String(typeof webhook_url !== 'undefined' && webhook_url !== null ? webhook_url : '')) }}</small>
 
     </div>
 
@@ -268,7 +268,7 @@
 
     <div>
 
-      <span class="wpdev-block">{{ title }}</span>
+      <span class="wpdev-block">{{ _.escape(String(typeof title !== 'undefined' && title !== null ? title : '')) }}</span>
 
     </div>
 
@@ -284,9 +284,9 @@
 
     <div>
 
-      <span class="wpdev-block">{{ name }}</span>
+      <span class="wpdev-block">{{ _.escape(String(typeof name !== 'undefined' && name !== null ? name : '')) }}</span>
 
-      <small>{{ slug }}</small>
+      <small>{{ _.escape(String(typeof slug !== 'undefined' && slug !== null ? slug : '')) }}</small>
 
     </div>
 
@@ -302,9 +302,9 @@
 
     <div>
 
-      <span class="wpdev-block">{{ post_title }} (#{{ ID }})</span>
+      <span class="wpdev-block">{{ _.escape(String(typeof post_title !== 'undefined' && post_title !== null ? post_title : '')) }} (#{{ _.escape(String(typeof ID !== 'undefined' && ID !== null ? ID : '')) }})</span>
 
-      <small>/{{ post_name }} - {{ post_status.charAt(0).toUpperCase() + post_status.slice(1) }}</small>
+      <small>/{{ _.escape(String(typeof post_name !== 'undefined' && post_name !== null ? post_name : '')) }} - {{ _.escape(String(typeof post_status === 'string' && post_status.length ? post_status.charAt(0).toUpperCase() + post_status.slice(1) : '')) }}</small>
 
     </div>
 
@@ -326,9 +326,9 @@
 
     <div>
 
-      <span class="wpdev-block">{{ label ?? id }} (#{{ id }})</span>
+      <span class="wpdev-block">{{ _.escape(String(label ?? id ?? '')) }} (#{{ _.escape(String(id ?? '')) }})</span>
 
-      <small>{{ description ?? id }}</small>
+      <small>{{ _.escape(String(description ?? id ?? '')) }}</small>
 
     </div>
 

@@ -21,8 +21,21 @@ if (!function_exists('wpdev_convert_to_state')) {
 function wpdev_convert_to_state($state_array = array()) {
 
 	$object = (object) $state_array; // Force object to prevent issues with Vue.
+	$flags  = JSON_HEX_TAG | JSON_HEX_AMP;
+	$json   = function_exists('wp_json_encode')
+		? wp_json_encode($object, $flags)
+		: json_encode($object, $flags);
 
-	return json_encode($object);
+	if (!is_string($json) || '' === $json) {
+		return '{}';
+	}
+
+	// Escape Vue 2 mustache delimiters to prevent DOM-template CSTI before mount.
+	return str_replace(
+		array('{{', '}}'),
+		array('\u007b\u007b', '\u007d\u007d'),
+		$json
+	);
 
 }
 }
@@ -80,9 +93,23 @@ function wpdev_remove_empty_p($content): ?string {
 if (!function_exists('wpdev_array_to_html_attrs')) {
 function wpdev_array_to_html_attrs($attributes = array()): string {
 
-	$attributes = array_map(fn($key, $value) => $key . '="' . htmlspecialchars((string) $value) . '"', array_keys($attributes), $attributes);
+	if (!is_array($attributes) || empty($attributes)) {
+		return '';
+	}
 
-	return implode(' ', $attributes);
+	$pairs = array();
+	foreach ($attributes as $key => $value) {
+		$attr_key = trim((string) $key);
+		if ('' === $attr_key || !preg_match('/^[a-zA-Z_:][a-zA-Z0-9_.:@-]*$/', $attr_key)) {
+			continue;
+		}
+		if (is_array($value) || is_object($value)) {
+			$value = function_exists('wp_json_encode') ? (string) wp_json_encode($value) : (string) json_encode($value);
+		}
+		$pairs[] = $attr_key . '="' . htmlspecialchars((string) $value, ENT_QUOTES, 'UTF-8') . '"';
+	}
+
+	return implode(' ', $pairs);
 
 }
 }
@@ -818,8 +845,8 @@ if (!function_exists('wpdev_render_empty_state')) {
 function wpdev_render_empty_state($args = array()) {
 
 	$args = wp_parse_args($args, array(
-		'message'                  => __('This is not yet available...'),
-		'sub_message'              => __('We\'re still working on this part of the product.'),
+		'message'                  => __('This is not yet available...', 'wpdev'),
+		'sub_message'              => __('We\'re still working on this part of the product.', 'wpdev'),
 		'link_label'               => __('&larr; Go Back', 'wpdev'),
 		'link_url'                 => 'javascript:history.go(-1)',
 		'link_classes'             => '',

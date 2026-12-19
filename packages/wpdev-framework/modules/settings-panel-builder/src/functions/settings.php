@@ -547,7 +547,7 @@ function wpdev_render_settings_panel_section( $section_slug, array $args = array
 			'html_attr'             => array(
 				'data-on-load'   => 'remove_block_ui',
 				'data-wpdev-app' => str_replace( '-', '_', $section_slug ),
-				'data-state'     => wp_json_encode( $state ),
+				'data-state'     => function_exists( 'wpdev_convert_to_state' ) ? wpdev_convert_to_state( $state ) : wp_json_encode( $state ),
 			),
 			'wrap_in_form_tag'      => false,
 		)

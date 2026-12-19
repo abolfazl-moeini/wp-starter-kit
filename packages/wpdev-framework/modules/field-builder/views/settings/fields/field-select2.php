@@ -18,19 +18,19 @@ $placeholder = isset($field['placeholder']) ? $field['placeholder'] : '';
 ?>
 
 <tr>
-  <th scope="row"><label for="<?php echo $field_slug; ?>"><?php echo $field['title']; ?></label> <?php echo wpdev_Util::tooltip($field['tooltip']); ?> </th>
+  <th scope="row"><label for="<?php echo esc_attr($field_slug); ?>"><?php echo esc_html((string) $field['title']); ?></label> <?php echo wpdev_Util::tooltip($field['tooltip']); ?> </th>
   <td>
 
-    <select data-width="350px" multiple="multiple" placeholder="<?php echo $placeholder; ?>"  class="wpdev-select" name="<?php echo $field_slug; ?>[]" id="<?php echo $field_slug; ?>">
+    <select data-width="350px" multiple="multiple" placeholder="<?php echo esc_attr((string) $placeholder); ?>"  class="wpdev-select" name="<?php echo esc_attr($field_slug); ?>[]" id="<?php echo esc_attr($field_slug); ?>">
 
       <?php foreach ($field['options'] as $value => $option) : ?>
-      <option <?php selected(in_array($value, $setting)); ?> value="<?php echo $value; ?>"><?php echo $option; ?></option>
+      <option <?php selected(in_array($value, $setting)); ?> value="<?php echo esc_attr((string) $value); ?>"><?php echo esc_html((string) $option); ?></option>
       <?php endforeach; ?>
 
     </select>
 
     <?php if (!empty($field['desc'])) : ?>
-    <p class="description" id="<?php echo $field_slug; ?>-desc">
+    <p class="description" id="<?php echo esc_attr($field_slug); ?>-desc">
       <?php echo $field['desc']; ?>
     </p>
     <?php endif; ?>

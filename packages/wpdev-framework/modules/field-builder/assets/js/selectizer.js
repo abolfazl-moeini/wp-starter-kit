@@ -58,6 +58,46 @@
   }
 
   /**
+   * Transform a Selectize template into a safe Underscore template source:
+   * - Triple braces `{{{ expr }}}` explicitly opt into unescaped HTML.
+   * - Media fields (`avatar` / `image`) strip `<script>`, inline event handlers, and dangerous URI schemes.
+   * - Every other bare `{{ expr }}` is automatically wrapped in `_.escape(...)` at the engine root.
+   *
+   * @param {string} rawHtml
+   * @return {string}
+   */
+  function buildSafeSelectizeTemplateSource(rawHtml) {
+    if (!rawHtml || typeof rawHtml !== 'string') {
+      return '';
+    }
+    var rawSlots = [];
+    var stage = rawHtml.replace(/\{\{\{([\s\S]+?)\}\}\}/g, function(__, expr) {
+      var idx = rawSlots.length;
+      rawSlots.push(String(expr).trim());
+      return '\u0000WPDEV_RAW_' + idx + '\u0000';
+    });
+
+    stage = stage.replace(/\{\{([\s\S]+?)\}\}/g, function(__, expr) {
+      var trimmed = String(expr).trim();
+      if (!trimmed) {
+        return '';
+      }
+      if (/^_\.escape\s*\(/.test(trimmed)) {
+        return '{{ ' + trimmed + ' }}';
+      }
+      if (/\b(?:avatar|image)\b/.test(trimmed)) {
+        return '{{ (function(__v){ return String(__v == null ? "" : __v).replace(/<script[\\s\\S]*?<\\/script>/gi, "").replace(/\\son[a-z]+\\s*=\\s*(?:"[^"]*"|\'[^\']*\'|[^\\s>]+)/gi, "").replace(/(href|src)\\s*=\\s*(["\'])\\s*(?:javascript|vbscript|data\\s*:\\s*text\\/html)[^"\']*\\2/gi, "$1=$2#$2"); })(' + trimmed + ') }}';
+      }
+      return '{{ _.escape(String((' + trimmed + ') == null ? "" : (' + trimmed + '))) }}';
+    });
+
+    return stage.replace(/\u0000WPDEV_RAW_(\d+)\u0000/g, function(__, idx) {
+      var rawExpr = rawSlots[Number(idx)];
+      return '{{ (' + rawExpr + ') == null ? "" : (' + rawExpr + ') }}';
+    });
+  }
+
+  /**
    * Get compiled template function cached by template name.
    * Eliminates repetitive DOM lookups and template recompilation.
    *
@@ -75,8 +115,8 @@
     if (!templateHtml) {
       return null;
     }
-    compiledTemplates[name] = _.template(templateHtml, {
-      interpolate: /\{\{(.+?)\}\}/g,
+    compiledTemplates[name] = _.template(buildSafeSelectizeTemplateSource(templateHtml), {
+      interpolate: /\{\{([\s\S]+?)\}\}/g,
     });
     return compiledTemplates[name];
   }
@@ -197,6 +237,185 @@
     return item;
   }
 
+  function parseBooleanFlag(value) {
+    if (value === true || value === 1 || value === '1' || value === 'true') {
+      return true;
+    }
+    if (value === false || value === 0 || value === '0' || value === 'false') {
+      return false;
+    }
+    return null;
+  }
+
+  function resolveClearable(el, explicitOption, isMulti) {
+    if (isMulti) {
+      return false;
+    }
+    var explicit = parseBooleanFlag(explicitOption);
+    if (explicit !== null) {
+      return explicit;
+    }
+    if (el) {
+      var $el = jQuery(el);
+      var attrVal = typeof el.getAttribute === 'function' ? el.getAttribute('data-clearable') : $el.attr('data-clearable');
+      var fromAttr = parseBooleanFlag(attrVal);
+      if (fromAttr !== null) {
+        return fromAttr;
+      }
+      var fromData = parseBooleanFlag($el.data('clearable'));
+      if (fromData !== null) {
+        return fromData;
+      }
+      if (el.required || $el.is('[required]')) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  function attachSingleSelectBehavior(selectize, controlInput, options) {
+    var isMulti = Boolean(options && options.isMulti);
+    var isClearable = Boolean(options && options.isClearable);
+    var singleStash = null;
+    var isStashing = false;
+
+    function stashAndClearSingle() {
+      if (isMulti || selectize.isLocked || selectize.isDisabled || !selectize.items.length) {
+        return;
+      }
+      singleStash = selectize.getValue();
+      isStashing = true;
+      try {
+        selectize.clear(true);
+      } finally {
+        isStashing = false;
+      }
+      selectize.loadedSearches = {};
+      selectize.showInput();
+    }
+
+    function restoreSingleStash() {
+      if (singleStash !== null && singleStash !== undefined && !selectize.items.length) {
+        selectize.setValue(singleStash, true);
+      }
+      singleStash = null;
+    }
+
+    function syncRemoveButtonA11y() {
+      if (!isClearable || !selectize.$control || typeof selectize.$control.find !== 'function') {
+        return;
+      }
+      var l10n = (window.wpdev_selectizer && window.wpdev_selectizer.i18n) || {};
+      var removeLabel = l10n.remove || 'Remove';
+      selectize.$control.find('.remove-single').each(function () {
+        var btn = this;
+        if (!btn.getAttribute('aria-label')) {
+          btn.setAttribute('aria-label', removeLabel);
+        }
+        btn.setAttribute('title', removeLabel);
+      });
+    }
+
+    if (!isMulti) {
+      selectize.on('dropdown_open', function() {
+        selectize.showInput();
+        if (controlInput) {
+          controlInput.focus();
+        }
+      });
+
+      selectize.on('clear', function() {
+        if (isStashing) {
+          return;
+        }
+        singleStash = null;
+        selectize.loadedSearches = {};
+        selectize.showInput();
+      });
+
+      if (selectize.$control && typeof selectize.$control.on === 'function') {
+        selectize.$control.on('mousedown', '.remove-single', function(event) {
+          event.stopPropagation();
+        });
+        selectize.$control.on('click', '.remove-single', function(event) {
+          event.stopPropagation();
+        });
+      }
+
+      if (controlInput) {
+        controlInput.addEventListener('keydown', function(event) {
+          if (selectize.isLocked || selectize.isDisabled) {
+            return;
+          }
+          var key = event.key || '';
+          if (key === 'Escape' && singleStash !== null && !selectize.items.length) {
+            if (typeof selectize.setTextboxValue === 'function') {
+              selectize.setTextboxValue('');
+            } else {
+              controlInput.value = '';
+            }
+            selectize.lastValue = '';
+            restoreSingleStash();
+            return;
+          }
+          var isDeleteKey = key === 'Backspace' || key === 'Delete';
+          if (isClearable && !selectize.items.length && singleStash !== null && isDeleteKey && (controlInput.value || '') === '') {
+            singleStash = null;
+            selectize.lastValue = '';
+            selectize.loadedSearches = {};
+            selectize.showInput();
+            selectize.trigger('change', selectize.getValue());
+            return;
+          }
+          if (!selectize.items.length) {
+            return;
+          }
+          var modifier = event.ctrlKey || event.metaKey || event.altKey;
+          var pasteShortcut = (key === 'v' || key === 'V') && (event.ctrlKey || event.metaKey) && !event.altKey;
+          var isCompositionOrUnknown = key === 'Process' || key === 'Dead' || key === 'Unidentified';
+          var isTypingChar = key.length === 1 && !modifier;
+          if (!pasteShortcut && !isCompositionOrUnknown && !isTypingChar && !isDeleteKey) {
+            return;
+          }
+          if (isClearable && isDeleteKey && (controlInput.value || '') === '') {
+            singleStash = null;
+            selectize.clear();
+            return;
+          }
+          stashAndClearSingle();
+        }, true);
+
+        controlInput.addEventListener('paste', function() {
+          stashAndClearSingle();
+        }, true);
+      }
+
+      selectize.on('item_add', function() {
+        singleStash = null;
+        syncRemoveButtonA11y();
+      });
+
+      selectize.on('dropdown_close', function() {
+        var typingValue = controlInput ? (controlInput.value || '') : '';
+        if (selectize.isFocused && (typingValue !== '' || selectize.loading > 0)) {
+          return;
+        }
+        restoreSingleStash();
+      });
+
+      selectize.on('blur', function() {
+        restoreSingleStash();
+      });
+
+      syncRemoveButtonA11y();
+    }
+
+    return {
+      stashAndClearSingle: stashAndClearSingle,
+      restoreSingleStash: restoreSingleStash,
+    };
+  }
+
   window.wpdev_selector = function wpdev_selector(options) {
 
     options = _.defaults(options, {
@@ -234,6 +453,7 @@
 
     var maxItems = Number(options.maxItems) || 1;
     var isMulti = maxItems > 1;
+    var isClearable = resolveClearable(options.el, options.clearable, isMulti);
     /** @type {JQuery.jqXHR|null} */
     var searchXhr = null;
 
@@ -244,9 +464,10 @@
       options: initialOptions,
       maxItems: options.maxItems,
       create: options.create,
-      // × only for multi chips. Single ajax fields (e.g. professor) change by
-      // opening the control and searching again — no remove_button.
-      plugins: isMulti ? ['remove_button'] : [],
+      // × for multi chips and for single fields that explicitly opt in via
+      // data-clearable (e.g. removable filter selections). Other single ajax
+      // fields (e.g. professor) change by searching again without a × control.
+      plugins: (isMulti || isClearable) ? ['remove_button'] : [],
       // Avoid keeping the menu open (and re-rendering options) after each pick.
       closeAfterSelect: isMulti,
       // Highlighting re-walks the dropdown DOM on every refreshOptions().
@@ -418,87 +639,11 @@
 
     const selectize = select[0].selectize;
 
-    var singleStash = null;
     var controlInput = (selectize.$control_input && selectize.$control_input[0]) ? selectize.$control_input[0] : null;
-
-    function stashAndClearSingle() {
-      if (isMulti || selectize.isLocked || selectize.isDisabled || !selectize.items.length) {
-        return;
-      }
-      singleStash = selectize.getValue();
-      selectize.clear(true);
-      selectize.loadedSearches = {};
-      selectize.showInput();
-    }
-
-    function restoreSingleStash() {
-      if (singleStash !== null && singleStash !== undefined && !selectize.items.length) {
-        selectize.setValue(singleStash, true);
-      }
-      singleStash = null;
-    }
-
-    // Single ajax model: no × control — let users replace the value by typing.
-    // Selectize blocks keystrokes while single mode is full/hidden, so clear the
-    // selected chip on the first typing keydown / paste (before Selectize's
-    // handler) and silently restore the old value on blur, Escape, or manual
-    // close — never mid-typing when refreshOptions() closes on 0 local matches.
-    if (!isMulti) {
-      selectize.on('dropdown_open', function () {
-        selectize.showInput();
-        if (controlInput) {
-          controlInput.focus();
-        }
-      });
-
-      if (controlInput) {
-        controlInput.addEventListener('keydown', function (event) {
-          var key = event.key || '';
-          if (key === 'Escape' && singleStash !== null && !selectize.items.length) {
-            if (typeof selectize.setTextboxValue === 'function') {
-              selectize.setTextboxValue('');
-            } else {
-              controlInput.value = '';
-            }
-            selectize.lastValue = '';
-            restoreSingleStash();
-            return;
-          }
-          if (!selectize.items.length || selectize.isLocked || selectize.isDisabled) {
-            return;
-          }
-          var modifier = event.ctrlKey || event.metaKey || event.altKey;
-          var pasteShortcut = (key === 'v' || key === 'V') && (event.ctrlKey || event.metaKey) && !event.altKey;
-          var isCompositionOrUnknown = key === 'Process' || key === 'Dead' || key === 'Unidentified';
-          var isTypingChar = key.length === 1 && !modifier;
-          var isDeleteKey = key === 'Backspace' || key === 'Delete';
-          if (!pasteShortcut && !isCompositionOrUnknown && !isTypingChar && !isDeleteKey) {
-            return;
-          }
-          stashAndClearSingle();
-        }, true);
-
-        controlInput.addEventListener('paste', function () {
-          stashAndClearSingle();
-        }, true);
-      }
-
-      selectize.on('item_add', function () {
-        singleStash = null;
-      });
-
-      selectize.on('dropdown_close', function () {
-        var typingValue = controlInput ? (controlInput.value || '') : '';
-        if (selectize.isFocused && (typingValue !== '' || selectize.loading > 0)) {
-          return;
-        }
-        restoreSingleStash();
-      });
-
-      selectize.on('blur', function () {
-        restoreSingleStash();
-      });
-    }
+    var singleBehavior = attachSingleSelectBehavior(selectize, controlInput, {
+      isMulti: isMulti,
+      isClearable: isClearable,
+    });
 
     // Search on `input` (paste, IME/composition, autofill) instead of only keyup.
     // Skip duplicate work when Selectize's keyup handler already saw this value.
@@ -512,7 +657,7 @@
           return;
         }
         if (value !== '') {
-          stashAndClearSingle();
+          singleBehavior.stashAndClearSingle();
         }
         selectize.lastValue = value;
         if (value === '') {
@@ -597,6 +742,7 @@
   function initCreatableSelectize(item) {
     var $item = jQuery(item);
     var isMultiple = Boolean(item.multiple) || Number($item.data('max-items')) > 1;
+    var isClearable = resolveClearable(item, undefined, isMultiple);
     var config = window.wpdev_selectizer || {};
     var l10n = config.i18n || {};
     var addNewLabel = l10n.addNew || 'Add new item…';
@@ -604,7 +750,7 @@
 
     var select = $item.selectize({
       maxItems: isMultiple ? (Number($item.data('max-items')) || null) : 1,
-      plugins: isMultiple ? ['remove_button'] : [],
+      plugins: (isMultiple || isClearable) ? ['remove_button'] : [],
       create: function(input) {
         var raw = String(input || '').replace(/\s+/g, ' ').trim();
         if (!raw) {
@@ -646,31 +792,17 @@
     var controlInput = selectize.$control_input && selectize.$control_input[0]
       ? selectize.$control_input[0]
       : null;
-    var singleStash = null;
-
-    function stashAndClearSingle() {
-      if (isMultiple || selectize.isLocked || selectize.isDisabled || !selectize.items.length) {
-        return;
-      }
-      singleStash = selectize.getValue();
-      selectize.clear(true);
-      selectize.loadedSearches = {};
-      selectize.showInput();
-    }
-
-    function restoreSingleStash() {
-      if (singleStash !== null && singleStash !== undefined && !selectize.items.length) {
-        selectize.setValue(singleStash, true);
-      }
-      singleStash = null;
-    }
+    var singleBehavior = attachSingleSelectBehavior(selectize, controlInput, {
+      isMulti: isMultiple,
+      isClearable: isClearable,
+    });
 
     function beginNewEntry() {
       if (selectize.isLocked || selectize.isDisabled) {
         return;
       }
       if (!isMultiple) {
-        stashAndClearSingle();
+        singleBehavior.stashAndClearSingle();
       }
       if (controlInput) {
         selectize.showInput();
@@ -716,65 +848,6 @@
       }
     }
 
-    // Single select: allow typing to replace the selected item while keeping
-    // the previous value restorable on Escape/blur/close.
-    if (!isMultiple) {
-      selectize.on('dropdown_open', function() {
-        selectize.showInput();
-        if (controlInput) {
-          controlInput.focus();
-        }
-      });
-
-      if (controlInput) {
-        controlInput.addEventListener('keydown', function(event) {
-          var key = event.key || '';
-          if (key === 'Escape' && singleStash !== null && !selectize.items.length) {
-            if (typeof selectize.setTextboxValue === 'function') {
-              selectize.setTextboxValue('');
-            } else {
-              controlInput.value = '';
-            }
-            selectize.lastValue = '';
-            restoreSingleStash();
-            return;
-          }
-          if (!selectize.items.length || selectize.isLocked || selectize.isDisabled) {
-            return;
-          }
-          var modifier = event.ctrlKey || event.metaKey || event.altKey;
-          var pasteShortcut = (key === 'v' || key === 'V') && (event.ctrlKey || event.metaKey) && !event.altKey;
-          var isCompositionOrUnknown = key === 'Process' || key === 'Dead' || key === 'Unidentified';
-          var isTypingChar = key.length === 1 && !modifier;
-          var isDeleteKey = key === 'Backspace' || key === 'Delete';
-          if (!pasteShortcut && !isCompositionOrUnknown && !isTypingChar && !isDeleteKey) {
-            return;
-          }
-          stashAndClearSingle();
-        }, true);
-
-        controlInput.addEventListener('paste', function() {
-          stashAndClearSingle();
-        }, true);
-      }
-
-      selectize.on('item_add', function() {
-        singleStash = null;
-      });
-
-      selectize.on('dropdown_close', function() {
-        var typingValue = controlInput ? (controlInput.value || '') : '';
-        if (selectize.isFocused && (typingValue !== '' || selectize.loading > 0)) {
-          return;
-        }
-        restoreSingleStash();
-      });
-
-      selectize.on('blur', function() {
-        restoreSingleStash();
-      });
-    }
-
     if (controlInput) {
       controlInput.addEventListener('input', function() {
         if (selectize.isLocked || selectize.isDisabled) {
@@ -786,7 +859,7 @@
           return;
         }
         if (value !== '') {
-          stashAndClearSingle();
+          singleBehavior.stashAndClearSingle();
         }
         selectize.lastValue = value;
         if (value === '') {
@@ -839,7 +912,19 @@
         initCreatableSelectize(item);
         return;
       }
-      jQuery(item).selectize();
+      var isPlainMultiple = Boolean(item.multiple) || Number(jQuery(item).data('max-items')) > 1;
+      var isPlainClearable = resolveClearable(item, undefined, isPlainMultiple);
+      var plainSelect = jQuery(item).selectize({
+        plugins: (isPlainMultiple || isPlainClearable) ? ['remove_button'] : [],
+      });
+      var plainSelectize = plainSelect && plainSelect[0] ? plainSelect[0].selectize : null;
+      if (plainSelectize && !isPlainMultiple) {
+        var plainControlInput = plainSelectize.$control_input && plainSelectize.$control_input[0] ? plainSelectize.$control_input[0] : null;
+        attachSingleSelectBehavior(plainSelectize, plainControlInput, {
+          isMulti: isPlainMultiple,
+          isClearable: isPlainClearable,
+        });
+      }
     });
 
     var $categoryTargets = $root.is('[data-selectize-categories]') ? $root.add($root.find('[data-selectize-categories]')) : $root.find('[data-selectize-categories]');
@@ -879,6 +964,7 @@
         labelField: jQuery(item).data('label-field'),
         searchField: jQuery(item).data('search-field'),
         maxItems: jQuery(item).data('max-items'),
+        clearable: resolveClearable(item, undefined, Number(jQuery(item).data('max-items')) > 1),
         selected: selectedData,
         options: [],
         data: {

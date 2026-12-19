@@ -367,15 +367,19 @@ class Dashboard_Widgets {
 	 */
 	public function handle_table_csv() {
 
-		$date_range = wpdev_request('date_range');
-		$headers    = json_decode(stripslashes((string) wpdev_request('headers')));
-		$data       = json_decode(stripslashes((string) wpdev_request('data')));
+		$date_range  = sanitize_text_field( (string) wpdev_request( 'date_range', '' ) );
+		$slug        = sanitize_key( (string) wpdev_request( 'slug', 'report' ) );
+		$raw_headers = json_decode( stripslashes( (string) wpdev_request( 'headers', '[]' ) ), true );
+		$raw_data    = json_decode( stripslashes( (string) wpdev_request( 'data', '[]' ) ), true );
 
-		$file_name = sprintf('wpdev-%s_%s_(%s)', wpdev_request('slug'), $date_range, gmdate('Y-m-d', wpdev_get_current_time('timestamp')));
+		$headers = is_array( $raw_headers ) ? $raw_headers : array();
+		$rows    = is_array( $raw_data ) ? $raw_data : array();
 
-		$data = array_merge(array($headers), $data);
+		$file_name = sprintf( 'wpdev-%s_%s_(%s)', $slug, $date_range, gmdate( 'Y-m-d', wpdev_get_current_time( 'timestamp' ) ) );
 
-		wpdev_generate_csv($file_name, $data);
+		$data = ! empty( $headers ) ? array_merge( array( $headers ), $rows ) : $rows;
+
+		wpdev_generate_csv( $file_name, $data );
 
 		die;
 

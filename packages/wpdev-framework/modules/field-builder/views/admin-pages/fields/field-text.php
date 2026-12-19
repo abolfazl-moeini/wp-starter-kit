@@ -33,10 +33,10 @@
 
           <div class="wpdev-mar-l-1 wpdev-mar-y-1" v-cloak>
             <a
-              v-bind:href="'<?php echo wpdev_get_isset($field->html_attr, 'data-base-link'); ?>' + '=' + <?php echo wpdev_get_isset($field->html_attr, 'v-model'); ?>"
+              v-bind:href="<?php echo esc_attr( "'" . esc_js( (string) wpdev_get_isset( $field->html_attr, 'data-base-link' ) ) . "' + '=' + " . preg_replace( '/[^a-zA-Z0-9_.$]/', '', (string) wpdev_get_isset( $field->html_attr, 'v-model' ) ) ); ?>"
               target="_blank"
               class="button"
-              v-show='<?php echo wpdev_get_isset($field->html_attr, 'v-model'); ?>'
+              v-show="<?php echo esc_attr( preg_replace( '/[^a-zA-Z0-9_.$]/', '', (string) wpdev_get_isset( $field->html_attr, 'v-model' ) ) ); ?>"
               <?php echo wpdev_tooltip_text(__('View', 'wpdev')); ?>
             >
               <span class="dashicons-wpdev-popup wpdev-mar-0 wpdev-pad-0"></span>

@@ -105,7 +105,6 @@ const loadApp = (element, app_id, callback = null) => {
     computed: {
       hooks: () => hooks,
       console: () => console,
-      window: () => window,
       shortcode() {
         if (typeof this.id === "undefined" || typeof this.attributes === "undefined") {
           return "";

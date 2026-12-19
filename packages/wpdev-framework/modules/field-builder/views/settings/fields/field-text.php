@@ -21,7 +21,7 @@
 
     <div class="wpdev-w-2/3">
 
-      <input <?php echo $field->html_attr ? $field->get_html_attributes() : ''; ?>  <?php echo $field->disabled ? 'disabled="disabled"' : ''; ?> name="<?php echo esc_attr($field->id); ?>" type="<?php echo esc_attr($field->type); ?>" id="<?php echo esc_attr($field->id); ?>" class="regular-text" value="<?php echo wpdev_get_setting($field->id); ?>" placeholder="<?php echo $field->placeholder ? $field->placeholder : ''; ?>">
+      <input <?php echo $field->html_attr ? $field->get_html_attributes() : ''; ?>  <?php echo $field->disabled ? 'disabled="disabled"' : ''; ?> name="<?php echo esc_attr($field->id); ?>" type="<?php echo esc_attr($field->type); ?>" id="<?php echo esc_attr($field->id); ?>" class="regular-text" value="<?php echo esc_attr((string) wpdev_get_setting($field->id)); ?>" placeholder="<?php echo $field->placeholder ? esc_attr((string) $field->placeholder) : ''; ?>">
 
       <?php if (isset($field->append) && !empty($field->append)) : ?>
 
@@ -31,7 +31,7 @@
 
       <?php if ($field->desc) : ?>
 
-        <p class="description" id="<?php echo $field->id; ?>-desc">
+        <p class="description" id="<?php echo esc_attr($field->id); ?>-desc">
 
           <?php echo $field->desc; ?>
 

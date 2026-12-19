@@ -308,6 +308,6 @@
   </div>
   <!-- /Add new Step Section -->
 
-  <textarea class="wpdev-hidden" v-cloak name="_settings" v-html="JSON.stringify(steps)"></textarea>
+  <textarea class="wpdev-hidden" v-cloak name="_settings" :value="JSON.stringify(steps)"></textarea>
 
 </div>

@@ -102,16 +102,25 @@ class API {
 
 		} // end if;
 
-		$current_route = $_SERVER['REQUEST_URI'];
-
-		$rest_url  = rest_url();
-		$rest_path = rtrim(parse_url($rest_url, PHP_URL_PATH), '/');
-
-		if (strncmp((string) $current_route, $rest_path . '/' . $this->get_namespace(), strlen($rest_path . '/' . $this->get_namespace())) !== 0) {
-
+		$current_route = isset( $_SERVER['REQUEST_URI'] ) ? (string) $_SERVER['REQUEST_URI'] : '';
+		if ( '' === $current_route ) {
 			return $result;
+		}
 
-		} // end if;
+		$rest_url    = rest_url();
+		$parsed_path = parse_url( (string) $rest_url, PHP_URL_PATH );
+		$rest_path   = is_string( $parsed_path ) ? rtrim( $parsed_path, '/' ) : '/wp-json';
+		$prefix      = $rest_path . '/' . $this->get_namespace();
+		$prefix_len  = strlen( $prefix );
+
+		if ( strncmp( $current_route, $prefix, $prefix_len ) !== 0 ) {
+			return $result;
+		}
+
+		$next_char = strlen( $current_route ) > $prefix_len ? $current_route[ $prefix_len ] : '';
+		if ( '' !== $next_char && '/' !== $next_char && '?' !== $next_char ) {
+			return $result;
+		}
 
 		return true;
 
@@ -198,23 +207,49 @@ class API {
 	public function get_auth() {
 
 		return array(
-			'api_key'    => wpdev_get_setting('api_key', 'prevent'),
-			'api_secret' => wpdev_get_setting('api_secret', 'prevent'),
+			'api_key'    => (string) wpdev_get_setting( 'api_key', '' ),
+			'api_secret' => (string) wpdev_get_setting( 'api_secret', '' ),
 		);
 
 	} // end get_auth;
 
 	/**
-	 * Validate a pair of API credentials
+	 * Validate a pair of API credentials (fail-closed, constant-time).
 	 *
 	 * @since 1.7.4
-	 * @param string $api_key The API key.
-	 * @param string $api_secret The API secret.
+	 * @param mixed $api_key    The API key.
+	 * @param mixed $api_secret The API secret.
 	 * @return boolean
 	 */
-	public function validate_credentials($api_key, $api_secret) {
+	public function validate_credentials( $api_key, $api_secret ) {
 
-		return compact('api_key', 'api_secret') === $this->get_auth(); // phpcs:ignore
+		if ( ! is_string( $api_key ) || ! is_string( $api_secret ) ) {
+			return false;
+		}
+
+		$api_key    = trim( $api_key );
+		$api_secret = trim( $api_secret );
+
+		if ( '' === $api_key || '' === $api_secret || 'prevent' === $api_key || 'prevent' === $api_secret ) {
+			return false;
+		}
+
+		$stored        = $this->get_auth();
+		$stored_key    = isset( $stored['api_key'] ) ? trim( (string) $stored['api_key'] ) : '';
+		$stored_secret = isset( $stored['api_secret'] ) ? trim( (string) $stored['api_secret'] ) : '';
+
+		if (
+			'' === $stored_key
+			|| '' === $stored_secret
+			|| 'prevent' === $stored_key
+			|| 'prevent' === $stored_secret
+			|| strlen( $stored_key ) < 8
+			|| strlen( $stored_secret ) < 8
+		) {
+			return false;
+		}
+
+		return hash_equals( $stored_key, $api_key ) && hash_equals( $stored_secret, $api_secret );
 
 	} // end validate_credentials;
 
@@ -302,8 +337,8 @@ class API {
 
 		if (isset($_SERVER['PHP_AUTH_USER']) && $_SERVER['PHP_AUTH_USER']) {
 
-			$api_key    = $_SERVER['PHP_AUTH_USER'];
-			$api_secret = $_SERVER['PHP_AUTH_PW'];
+			$api_key    = (string) $_SERVER['PHP_AUTH_USER'];
+			$api_secret = isset($_SERVER['PHP_AUTH_PW']) ? (string) $_SERVER['PHP_AUTH_PW'] : '';
 
 		} else {
 

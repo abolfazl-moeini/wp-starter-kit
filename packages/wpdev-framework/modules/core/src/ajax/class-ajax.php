@@ -489,24 +489,17 @@ class Ajax {
 			}
 		}
 
-		$model = function_exists( 'wpdev_request' )
+		$raw_model = function_exists( 'wpdev_request' )
 			? (string) wpdev_request( 'model', '' )
 			: ( isset( $_REQUEST['model'] ) ? (string) $_REQUEST['model'] : '' );
+		$model = strtolower( trim( $raw_model ) );
 
 		// Setting search and omnibox jumper search require administrative settings privileges.
-		if ( 'setting' === $model || 'all' === $model ) {
+		if ( '' === $model || 'setting' === $model || 'all' === $model ) {
 			return false;
 		}
 
 		if ( function_exists( 'current_user_can' ) ) {
-			// Check specific post type edit capability if model exists.
-			if ( '' !== $model && function_exists( 'post_type_exists' ) && post_type_exists( $model ) ) {
-				$pt_obj = get_post_type_object( $model );
-				if ( $pt_obj && ! empty( $pt_obj->cap->edit_posts ) && current_user_can( $pt_obj->cap->edit_posts ) ) {
-					return true;
-				}
-			}
-
 			// User model search requires administrative capabilities (DEF-026).
 			if ( 'user' === $model ) {
 				return current_user_can( 'list_users' )
@@ -514,11 +507,17 @@ class Ajax {
 					|| current_user_can( 'manage_network' );
 			}
 
-			// General content editors / managers (posts, pages, products).
-			if ( current_user_can( 'edit_posts' )
-				|| current_user_can( 'edit_products' )
-				|| current_user_can( 'edit_pages' ) ) {
-				return true;
+			// Registered post types ONLY: prevent non-admin editors from invoking
+			// arbitrary `wpdev_get_{$model}s` framework helpers (e.g. all_setting, event).
+			if ( function_exists( 'post_type_exists' ) && post_type_exists( $model ) ) {
+				$pt_obj = function_exists( 'get_post_type_object' ) ? get_post_type_object( $model ) : null;
+				if ( $pt_obj && ! empty( $pt_obj->cap->edit_posts ) ) {
+					return current_user_can( $pt_obj->cap->edit_posts );
+				}
+
+				return current_user_can( 'edit_posts' )
+					|| current_user_can( 'edit_products' )
+					|| current_user_can( 'edit_pages' );
 			}
 		}
 
@@ -775,7 +774,8 @@ class Ajax {
 		 */
 		do_action('wpdev_before_search_models');
 
-		if (wpdev_request('model') === 'all') {
+		$normalized_model = strtolower( trim( (string) wpdev_request( 'model', '' ) ) );
+		if ( 'all' === $normalized_model ) {
 
 			$this->search_all_models();
 
@@ -788,6 +788,7 @@ class Ajax {
 			'query'   => array(),
 			'exclude' => array()
 		));
+		$args['model'] = sanitize_key( strtolower( trim( (string) $args['model'] ) ) );
 
 		$query = array_merge($args['query'], array(
 			'number' => -1,
@@ -978,28 +979,66 @@ class Ajax {
 
 		} else {
 
-			$model_func = 'wpdev_get_' . strtolower((string) $args['model']) . 's';
+			$allowed_entity_models = (array) apply_filters(
+				'wpdev_searchable_entity_models',
+				array(
+					'membership',
+					'customer',
+					'product',
+					'plan',
+					'discount_code',
+					'domain',
+					'webhook',
+					'broadcast',
+					'checkout_form',
+					'payment',
+					'site',
+					'email',
+					'form',
+				)
+			);
 
-			if (function_exists($model_func)) {
+			if ( in_array( $args['model'], $allowed_entity_models, true ) ) {
+				$model_func = 'wpdev_get_' . $args['model'] . 's';
 
-				$results = $model_func($query);
-
-			} // end if;
+				if ( function_exists( $model_func ) ) {
+					$results = $model_func( $query );
+				}
+			}
 
 		} // end if;
 
 		// Try search by hash if do not have any result
-		if (empty($results)) {
+		if ( empty( $results ) ) {
 
-			$model_func = 'wpdev_get_' . strtolower((string) $args['model']) . '_by_hash';
+			$hash_models = (array) apply_filters(
+				'wpdev_searchable_entity_models',
+				array(
+					'membership',
+					'customer',
+					'product',
+					'plan',
+					'discount_code',
+					'domain',
+					'webhook',
+					'broadcast',
+					'checkout_form',
+					'payment',
+					'site',
+					'email',
+					'form',
+				)
+			);
 
-			if (function_exists($model_func)) {
+			if ( in_array( $args['model'], $hash_models, true ) ) {
+				$model_func = 'wpdev_get_' . $args['model'] . '_by_hash';
 
-				$result = $model_func(trim((string) $query['search'], '*'));
-
-				$results = $result ? array($result) : array();
-
-			} // end if;
+				if ( function_exists( $model_func ) ) {
+					$search_str = isset( $query['search'] ) ? trim( (string) $query['search'], '*' ) : '';
+					$result     = $model_func( $search_str );
+					$results    = $result ? array( $result ) : array();
+				}
+			}
 
 		} // end if;
 

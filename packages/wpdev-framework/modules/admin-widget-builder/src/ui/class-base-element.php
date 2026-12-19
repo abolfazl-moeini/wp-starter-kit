@@ -805,7 +805,7 @@ abstract class Base_Element {
 		$fields['shortcode_result'] = array(
 			'type'            => 'note',
 			'wrapper_classes' => 'sm:wpdev-block',
-			'desc'            => '<div class="wpdev-w-full"><span class="wpdev-my-1 wpdev-text-2xs wpdev-uppercase wpdev-font-bold wpdev-block">' . __('Result', 'wpdev') . '</span><pre v-html="shortcode" id="wpdev-shortcode" style="overflow-x: scroll !important;" class="wpdev-text-center wpdev-p-4 wpdev-m-0 wpdev-mt-2 wpdev-rounded wpdev-content-center wpdev-bg-gray-800 wpdev-text-white wpdev-font-mono wpdev-border wpdev-border-solid wpdev-border-gray-300 wpdev-max-h-screen wpdev-overflow-x-scroll"></pre></div>',
+			'desc'            => '<div class="wpdev-w-full"><span class="wpdev-my-1 wpdev-text-2xs wpdev-uppercase wpdev-font-bold wpdev-block">' . __('Result', 'wpdev') . '</span><pre v-text="shortcode" id="wpdev-shortcode" style="overflow-x: scroll !important;" class="wpdev-text-center wpdev-p-4 wpdev-m-0 wpdev-mt-2 wpdev-rounded wpdev-content-center wpdev-bg-gray-800 wpdev-text-white wpdev-font-mono wpdev-border wpdev-border-solid wpdev-border-gray-300 wpdev-max-h-screen wpdev-overflow-x-scroll"></pre></div>',
 		);
 
 		$fields['submit_copy'] = array(

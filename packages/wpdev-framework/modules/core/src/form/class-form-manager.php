@@ -70,6 +70,8 @@ class Form_Manager extends Base_Manager {
 
 		} // end if;
 
+		$safe_message = function_exists( 'wp_kses_post' ) ? wp_kses_post( (string) $message ) : esc_html( (string) $message );
+
 		echo sprintf('
       <div class="wpdev-modal-form wpdev-h-full wpdev-inline wpdev-justify-center wpdev-surface-gray-200 wpdev-mar-0 wpdev-mar-t-0 wpdev--mb-3">
         <div>
@@ -77,7 +79,7 @@ class Form_Manager extends Base_Manager {
           <span class="wpdev-block wpdev-type-sm">%s</span>
         </div>
       </div>
-    ', $message);
+    ', $safe_message);
 
 		do_action('wpdev_form_scripts', false);
 
@@ -97,18 +99,25 @@ class Form_Manager extends Base_Manager {
 
 		$form = $this->get_form(wpdev_request('form'));
 
-		echo sprintf("<form class='wpdev_form wpdev-styling' id='%s' action='%s' method='post'>",
-		$form['id'],
-		$this->get_form_url($form['id'], array(
-			'action' => 'wpdev_form_handler',
-		)));
+		echo sprintf(
+			"<form class='wpdev_form wpdev-styling' id='%s' action='%s' method='post'>",
+			esc_attr( (string) $form['id'] ),
+			esc_url(
+				$this->get_form_url(
+					$form['id'],
+					array(
+						'action' => 'wpdev_form_handler',
+					)
+				)
+			)
+		);
 
 		echo sprintf('
 		<div v-cloak data-wpdev-app="%s" data-state="%s">
 			<ul class="wpdev-pad-4 wpdev-surface-red-200 wpdev-mar-0 wpdev-list-none" v-if="errors.length">
 				<li class="wpdev-mar-0 wpdev-pad-0" v-for="error in errors">{{ error.message }}</li>
 			</ul>
-		</div>', $form['id'] . '_errors', htmlspecialchars(json_encode(array('errors' => array()))));
+		</div>', esc_attr( (string) $form['id'] . '_errors' ), esc_attr( (string) json_encode( array( 'errors' => array() ) ) ) );
 
 		call_user_func($form['render']);
 

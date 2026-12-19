@@ -242,25 +242,32 @@ class Admin_Notices {
 	 */
 	public function ajax_dismiss_admin_notices() {
 
-		if (!wp_verify_nonce($_POST['nonce'], 'wpdev-dismiss-admin-notice')) {
+		$nonce = isset( $_POST['nonce'] ) ? sanitize_text_field( wp_unslash( (string) $_POST['nonce'] ) ) : '';
+		if ( '' === $nonce || ! wp_verify_nonce( $nonce, 'wpdev-dismiss-admin-notice' ) ) {
+			die( '-1' );
+		}
 
-			die('-1');
-
-		} // end if;
+		$notice_id = isset( $_POST['notice_id'] ) ? sanitize_text_field( wp_unslash( (string) $_POST['notice_id'] ) ) : '';
+		if ( '' === $notice_id || strlen( $notice_id ) > 128 ) {
+			die( '0' );
+		}
 
 		$dismissed = $this->get_dismissed_notices();
+		if ( ! is_array( $dismissed ) ) {
+			$dismissed = array();
+		}
 
-		if (!in_array($_POST['notice_id'], $dismissed, true)) {
+		if ( ! in_array( $notice_id, $dismissed, true ) && count( $dismissed ) < 500 ) {
 
-			$dismissed[] = $_POST['notice_id'];
+			$dismissed[] = $notice_id;
 
-			update_user_meta(get_current_user_id(), 'wpdev_dismissed_admin_notices', $dismissed);
+			update_user_meta( get_current_user_id(), 'wpdev_dismissed_admin_notices', $dismissed );
 
-			die('1');
+			die( '1' );
 
 		} // end if;
 
-		die('0');
+		die( '0' );
 
 	} // end ajax_dismiss_admin_notices;
 
