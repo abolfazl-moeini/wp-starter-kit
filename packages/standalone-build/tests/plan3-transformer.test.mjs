@@ -954,3 +954,84 @@ echo myplugin_public_api("ok", "fallback");
     await rm(tempDir, { recursive: true, force: true }).catch(() => {});
   }
 });
+
+test("Plan 3: unqualified global class-name strings inside namespaces must not resolve to same-namespace classes", async () => {
+  const tempDir = await mkdtemp(path.join(os.tmpdir(), "plan3-global-str-"));
+  const mapFile = path.join(tempDir, "symbol-map.json");
+  const srcFile = path.join(tempDir, "class-user-switching.php");
+  try {
+    await writeFile(
+      srcFile,
+      `<?php
+namespace WPDevFramework;
+
+class User_Switching {
+    public function check_active() {
+        return class_exists('user_switching');
+    }
+
+    public function get_url($user) {
+        return is_callable(array('user_switching', 'switch_to_url'))
+            ? call_user_func(array('user_switching', 'switch_to_url'), $user)
+            : '';
+    }
+
+    public function get_url_short($user) {
+        return is_callable(['user_switching', 'switch_to_url'])
+            ? call_user_func_array(['user_switching', 'switch_to_url'], [$user])
+            : '';
+    }
+
+    public function get_url_data_arg() {
+        return call_user_func(function () {
+            add_action('init', ['User_Switching', 'boot']);
+            return ['user_switching', 'switch_to_url'];
+        }, ['user_switching', 'switch_to_url']);
+    }
+
+    public function get_url_member_call($obj) {
+        return $obj->is_callable(['User_Switching', 'boot']);
+    }
+}
+`,
+      "utf8",
+    );
+    await execFileAsync("php", [TRANSFORMER_PHP, "--dump-map", tempDir, mapFile, "seed-gstr"]);
+    await execFileAsync("php", [TRANSFORMER_PHP, "--batch", tempDir, mapFile, "seed-gstr", ""]);
+    const transformed = await readFile(srcFile, "utf8");
+    assert.ok(
+      transformed.includes("class_exists('user_switching')"),
+      `class_exists('user_switching') must remain global, got:\n${transformed}`,
+    );
+    assert.ok(
+      transformed.includes("is_callable(array('user_switching', 'switch_to_url'))"),
+      `is_callable array class string must remain global, got:\n${transformed}`,
+    );
+    assert.ok(
+      transformed.includes("call_user_func(array('user_switching', 'switch_to_url')"),
+      `call_user_func array class string must remain global, got:\n${transformed}`,
+    );
+    assert.ok(
+      transformed.includes("is_callable(['user_switching', 'switch_to_url'])"),
+      `is_callable short-array class string must remain global, got:\n${transformed}`,
+    );
+    assert.ok(
+      transformed.includes("call_user_func_array(['user_switching', 'switch_to_url'], [$user])"),
+      `call_user_func_array short-array class string must remain global, got:\n${transformed}`,
+    );
+    assert.ok(
+      /add_action\s*\(\s*'init'\s*,\s*\[\s*'[^']*(?:WPDevFramework|_fc_)[^']*'\s*,\s*'boot'\s*\]\s*\)/i.test(transformed),
+      `closure-nested add_action must not escape into outer call_user_func, got:\n${transformed}`,
+    );
+    assert.ok(
+      /\$obj->is_callable\s*\(\s*\[\s*'[^']*(?:WPDevFramework|_fc_)[^']*'\s*,\s*'boot'\s*\]\s*\)/i.test(transformed),
+      `member call \$obj->is_callable must not be treated as global runtime callable, got:\n${transformed}`,
+    );
+    assert.ok(
+      !/return\s+class_exists\s*\(\s*'(?:WPDevFramework|_fc_)/i.test(transformed),
+      `transformer must never rewrite 'user_switching' into same-namespace or mangled class, got:\n${transformed}`,
+    );
+  } finally {
+    await rm(tempDir, { recursive: true, force: true }).catch(() => {});
+  }
+});

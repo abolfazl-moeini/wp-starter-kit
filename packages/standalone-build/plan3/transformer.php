@@ -1053,6 +1053,53 @@ class Plan3_Transformer {
 		return $this->array_open_in_callback_position( $tokens, $open_idx );
 	}
 
+	protected function is_global_runtime_callable_string( $tokens, $i ) {
+		$k = $this->prev_code_index( $tokens, $i );
+		$depth = 0;
+		$arg_index = 0;
+		$nullsafe_op = defined( 'T_NULLSAFE_OBJECT_OPERATOR' ) ? T_NULLSAFE_OBJECT_OPERATOR : -1;
+		while ( $k >= 0 ) {
+			$tk = $tokens[ $k ];
+			if ( is_string( $tk ) ) {
+				if ( $tk === ';' || $tk === '{' || $tk === '}' ) {
+					if ( $depth === 0 ) {
+						return false;
+					}
+				} elseif ( $tk === ')' || $tk === ']' ) {
+					$depth++;
+				} elseif ( $tk === ',' && $depth === 0 ) {
+					$arg_index++;
+				} elseif ( $tk === '[' || $tk === '(' ) {
+					if ( $depth > 0 ) {
+						$depth--;
+					} else {
+						$prev_idx = $this->prev_code_index( $tokens, $k );
+						$is_array_open = ( $tk === '[' )
+							|| ( $prev_idx >= 0 && is_array( $tokens[ $prev_idx ] ) && $tokens[ $prev_idx ][0] === T_ARRAY );
+						if ( $is_array_open ) {
+							// Reset comma counter for the enclosing call argument list.
+							$arg_index = 0;
+						} elseif ( $prev_idx >= 0 ) {
+							$before_fn = $this->prev_code_index( $tokens, $prev_idx );
+							$is_member_call = $before_fn >= 0 && is_array( $tokens[ $before_fn ] )
+								&& in_array( $tokens[ $before_fn ][0], array( T_OBJECT_OPERATOR, $nullsafe_op, T_DOUBLE_COLON ), true );
+							$is_qualified_call = defined( 'T_NAME_QUALIFIED' ) && is_array( $tokens[ $prev_idx ] ) && $tokens[ $prev_idx ][0] === T_NAME_QUALIFIED;
+							$fn_name = strtolower( $this->token_function_name( $tokens[ $prev_idx ] ) );
+							if ( ! $is_member_call && ! $is_qualified_call && $arg_index === 0 && in_array( $fn_name, array( 'is_callable', 'call_user_func', 'call_user_func_array' ), true ) ) {
+								return true;
+							}
+							if ( $fn_name !== '' ) {
+								return false;
+							}
+						}
+					}
+				}
+			}
+			$k = $this->prev_code_index( $tokens, $k );
+		}
+		return false;
+	}
+
 	protected function is_gettext_string( $tokens, $i ) {
 		$p = $this->prev_code_index( $tokens, $i );
 		if ( $p < 0 || ! is_string( $tokens[ $p ] ) || ( $tokens[ $p ] !== '(' && $tokens[ $p ] !== ',' ) ) {
@@ -3378,10 +3425,17 @@ class Plan3_Transformer {
 							}
 						}
 						$str_leading = ( substr( $raw_str, 0, 1 ) === '\\' ) ? '\\' : '';
-						// Runtime string resolution always starts from the global scope:
-						// a qualified string WITHOUT a leading slash ('Acme\Handler') still
-						// addresses the absolute FQCN, never a namespace-relative one.
-						if ( $str_leading === '' && strpos( $str_class_part, '\\' ) !== false ) {
+						// Runtime string resolution always starts from the global scope for
+						// reflection functions, runtime callable helpers, and qualified strings
+						// without a leading slash. Hook callback strings keep existing resolution.
+						if (
+							$str_leading === ''
+							&& (
+								strpos( $str_class_part, '\\' ) !== false
+								|| $is_reflection
+								|| $this->is_global_runtime_callable_string( $tokens, $i )
+							)
+						) {
 							$str_leading = '\\';
 						}
 						$str_resolved_target = $this->resolve_class_reference( $str_leading . $str_class_part, $current_namespace, $file_use_map );
