@@ -46,6 +46,7 @@ import { pathToFileURL } from "node:url";
 import * as os from "node:os";
 import {
   prepareComposerForRelease,
+  prepareComposerLockForRelease,
   releaseCopyExcludeNames,
   shouldStripRelativePath,
   stripNestedVendorDevTrees,
@@ -1176,6 +1177,17 @@ export async function prepareRelease(options = {}) {
       JSON.stringify(prepared, null, 2) + "\n",
       "utf8",
     );
+
+    const lockPath = path.join(distRoot, "composer.lock");
+    if (existsSync(lockPath)) {
+      const lock = JSON.parse(readFileSync(lockPath, "utf8"));
+      const preparedLock = prepareComposerLockForRelease(lock, root);
+      writeFileSync(
+        lockPath,
+        JSON.stringify(preparedLock, null, 4) + "\n",
+        "utf8",
+      );
+    }
 
     if (!skipComposer) {
       runComposerInstall(distRoot);

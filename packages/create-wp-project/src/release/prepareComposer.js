@@ -102,6 +102,47 @@ export function prepareComposerForRelease(
 }
 
 /**
+ * Rewrite relative external `type: "path"` dist URLs in composer.lock to
+ * absolute paths rooted at `sourceRoot` so `composer install --no-dev` works
+ * from the deeper `dist/<slug>/` staging directory.
+ *
+ * In-repo path packages (e.g. `packages/*`) stay relative so Composer installs
+ * from the staged copy inside `dist/`.
+ *
+ * @param {Record<string, unknown>} lock Parsed composer.lock object.
+ * @param {string} [sourceRoot] Absolute project root used to resolve relative URLs.
+ * @returns {Record<string, unknown>} A new object (input is not mutated).
+ */
+export function prepareComposerLockForRelease(lock, sourceRoot = "") {
+  const next = structuredClone
+    ? structuredClone(lock)
+    : JSON.parse(JSON.stringify(lock));
+
+  if (!sourceRoot) {
+    return next;
+  }
+
+  const absRoot = path.resolve(sourceRoot);
+  const rewriteList = (list) => {
+    if (!Array.isArray(list)) return;
+    for (const pkg of list) {
+      if (!pkg || typeof pkg !== "object") continue;
+      const dist = pkg.dist;
+      if (!dist || typeof dist !== "object" || dist.type !== "path") continue;
+      if (typeof dist.url !== "string" || isAbsolutePath(dist.url)) continue;
+      const resolved = path.resolve(absRoot, dist.url);
+      if (resolved.startsWith(absRoot + path.sep)) continue;
+      dist.url = resolved;
+    }
+  };
+
+  rewriteList(next.packages);
+  rewriteList(next["packages-dev"]);
+
+  return next;
+}
+
+/**
  * Patterns / names excluded from the initial source → dist copy.
  * (After composer install we strip more aggressively.)
  *
@@ -152,6 +193,7 @@ export function releaseStripDirNames() {
     "bin",
     "scripts",
     "tools",
+    "react-source",
   ];
 }
 
